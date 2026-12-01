@@ -63,7 +63,15 @@ func (r *linuxOOBRead) recv(fd uintptr) bool {
 	return r.recvErr != syscall.EAGAIN && r.recvErr != syscall.EWOULDBLOCK
 }
 
-func newOOBReadState(OOBCapablePacketConn) oobReadState {
+// newOOBReadState picks the batched reader. A conn that brings its own
+// ReadBatch is read through it: a wrapper that transforms datagrams
+// (hysteria2 obfuscation) has to see every packet, and recvmmsg on the raw fd
+// behind SyscallConn would bypass it, handing QUIC data it cannot authenticate.
+// Everything else keeps the zero-allocation recvmmsg path below.
+func newOOBReadState(c OOBCapablePacketConn) oobReadState {
+	if bc, ok := c.(batchConn); ok {
+		return newWrappedOOBRead(bc)
+	}
 	r := &linuxOOBRead{}
 	r.recvFn = r.recv
 	return r

@@ -72,6 +72,24 @@ type oobReadState interface {
 	datagram(c *oobConn, i int) (payload, oob []byte, addr *net.UDPAddr)
 }
 
+// oobSendThroughConn is implemented by a conn that rewrites outgoing datagrams
+// and therefore must issue the send itself. quic-go otherwise marshals the
+// address and calls sendmsg on the raw fd, which would put untouched payload on
+// the wire. Only conns written for this hook implement it (see the hysteria2
+// obfuscation wrapper), so plain sockets keep the zero-allocation path.
+type oobSendThroughConn interface {
+	OOBCapablePacketConn
+	// OOBSendThrough is a marker: the conn sends through WriteMsgUDP.
+	OOBSendThrough()
+}
+
+// OOBWrappingSupported tells wrappers that this build honours a conn's own
+// ReadBatch and its oobSendThroughConn marker. A wrapper that transforms
+// datagrams must not advertise OOBCapablePacketConn to a build without this:
+// such a build would read and send on the raw fd, silently bypassing the
+// transformation. Referencing it makes that dependency a compile-time one.
+const OOBWrappingSupported = true
+
 type oobConn struct {
 	OOBCapablePacketConn
 	rawConn syscall.RawConn
@@ -280,6 +298,13 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 		} else {
 			oob = appendIPv6ECNMsg(oob, ecn)
 		}
+	}
+
+	if _, ok := c.OOBCapablePacketConn.(oobSendThroughConn); ok {
+		// The conn transforms datagrams (obfuscation): it owns the send. n
+		// counts the plaintext bytes, matching what the raw path returns.
+		n, _, err := c.OOBCapablePacketConn.WriteMsgUDP(b, oob, udpAddr)
+		return n, err
 	}
 
 	// Marshal the remote address into a raw sockaddr. Using a pooled op avoids
