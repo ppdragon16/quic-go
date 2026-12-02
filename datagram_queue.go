@@ -148,13 +148,10 @@ func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 			rb.Init(initDatagramSendQueueLen)
 			return rb
 		}(),
-		// Use a ring buffer for the receive queue so steady-state enqueue
-		// never triggers slice growth allocations.
-		rcvQueue: func() ringbuffer.RingBuffer[[]byte] {
-			var rb ringbuffer.RingBuffer[[]byte]
-			rb.Init(initDatagramRcvQueueLen)
-			return rb
-		}(),
+		// The receive ring is allocated by HandleDatagramFrame on the first
+		// datagram: a proxy's connections mostly carry streams and never
+		// receive a DATAGRAM frame, and the ring costs initDatagramRcvQueueLen
+		// slice headers per connection for storage they never use.
 	}
 	return q
 }
@@ -271,6 +268,11 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	wire.PutDatagramFrame(f)
 	var queued bool
 	h.rcvMx.Lock()
+	if h.rcvQueue.Cap() == 0 {
+		// First datagram for this connection: allocate the receive ring at its
+		// initial size, so steady-state enqueue does not trigger slice growth.
+		h.rcvQueue.Init(initDatagramRcvQueueLen)
+	}
 	if h.rcvQueue.Len() < h.rcvQueue.Cap() {
 		h.rcvQueue.PushBack(buf)
 		queued = true

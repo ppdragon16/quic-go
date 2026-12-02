@@ -314,3 +314,31 @@ func TestDatagramSendQueueFullTimeoutDefault(t *testing.T) {
 		t.Fatalf("datagramSendQueueFullTimeout = %v, want 5s", datagramSendQueueFullTimeout)
 	}
 }
+
+// TestDatagramQueueReceiveRingIsLazy pins the per-connection saving: a queue
+// that never receives a DATAGRAM frame holds no receive ring, the first
+// datagram allocates it, and receiving from (or closing) such a queue before
+// any datagram is safe.
+func TestDatagramQueueReceiveRingIsLazy(t *testing.T) {
+	q := newDatagramQueue(func() {}, utils.DefaultLogger)
+	if got := q.rcvQueue.Cap(); got != 0 {
+		t.Fatalf("receive ring capacity before any datagram = %d, want 0", got)
+	}
+	// Receiving and closing without ever allocating the ring must not panic.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := q.Receive(ctx); err == nil {
+		t.Fatal("Receive on an empty queue returned a datagram")
+	}
+	q.CloseWithError(errors.New("test"))
+
+	q = newDatagramQueue(func() {}, utils.DefaultLogger)
+	q.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("hello")})
+	if got := q.rcvQueue.Cap(); got != initDatagramRcvQueueLen {
+		t.Fatalf("receive ring capacity after the first datagram = %d, want %d", got, initDatagramRcvQueueLen)
+	}
+	data, err := q.Receive(context.Background())
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("Receive = %q, %v; want %q, nil", data, err, "hello")
+	}
+}
