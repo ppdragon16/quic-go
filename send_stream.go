@@ -519,8 +519,11 @@ func (s *sendStream) cancelWrite(errorCode qerr.StreamErrorCode, remote bool) {
 	s.cancelled = true
 	s.finalError = &StreamError{StreamID: s.streamID, ErrorCode: errorCode, Remote: remote}
 	s.ctxCancel(s.finalError)
+	// This stream will not retransmit anything: return the buffers it owns.
+	// In-flight frames are released when the peer acknowledges them, when they
+	// are declared lost, or (on connection shutdown) by ReleaseStreamFrames.
 	s.numOutstandingFrames = 0
-	s.retransmissionQueue = nil
+	s.releaseOwnedBuffers()
 	s.queuedResetStreamFrame = &wire.ResetStreamFrame{
 		StreamID:  s.streamID,
 		FinalSize: s.writeOffset,
@@ -582,12 +585,36 @@ func (s *sendStream) SetWriteDeadline(t time.Time) error {
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
 func (s *sendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
+	if s.closedForShutdown {
+		s.mutex.Unlock()
+		return
+	}
 	s.closedForShutdown = true
+	s.releaseOwnedBuffers()
 	if s.finalError == nil && !s.finishedWriting {
 		s.finalError = err
 	}
 	s.mutex.Unlock()
 	s.signalWrite()
+}
+
+// releaseOwnedBuffers returns the pooled buffers this stream still owns: the
+// unsent split remainder in nextFrame and every frame in the retransmission
+// queue. Frames that are in flight are owned by the sent-packet history and
+// come back through OnAcked/OnLost (or, when the whole connection shuts down,
+// through the sentPacketHandler's ReleaseStreamFrames). Without this, a
+// cancelled or shut-down stream drops class-sized buffers to the GC, showing
+// up as an ever-growing gets/puts deficit in the shared pool. Callers must
+// hold s.mutex.
+func (s *sendStream) releaseOwnedBuffers() {
+	if s.nextFrame != nil {
+		s.nextFrame.PutBack()
+		s.nextFrame = nil
+	}
+	for _, f := range s.retransmissionQueue {
+		f.PutBack()
+	}
+	s.retransmissionQueue = nil
 }
 
 // signalWrite performs a non-blocking send on the writeChan
@@ -627,6 +654,10 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 	s.mutex.Lock()
 	if s.cancelled {
 		s.mutex.Unlock()
+		// The cancelled stream dropped its retransmission queue already and
+		// will not resend this frame, so the buffer goes back now instead of
+		// leaking with the frame.
+		sf.PutBack()
 		return
 	}
 	sf.DataLenPresent = true

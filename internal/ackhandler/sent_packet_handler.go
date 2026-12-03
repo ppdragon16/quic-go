@@ -173,6 +173,27 @@ func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
 	}
 }
 
+// ReleaseStreamFrames returns the pooled Data buffers of every STREAM frame
+// still held by the sent-packet history. Connection shutdown calls it after
+// the streams are gone: from that point on no ACK or loss callback fires for
+// these packets, so without this every in-flight STREAM frame (which carries a
+// class-sized buffer, since a payload is split into packet-sized frames with a
+// class-sized remainder) is dropped to the GC.
+func (h *sentPacketHandler) ReleaseStreamFrames() {
+	for _, pnSpace := range []*packetNumberSpace{h.initialPackets, h.handshakePackets, h.appDataPackets} {
+		if pnSpace == nil {
+			continue
+		}
+		_ = pnSpace.history.Iterate(func(p *packet) (bool, error) {
+			for _, f := range p.StreamFrames {
+				f.Frame.PutBack()
+			}
+			p.StreamFrames = nil
+			return true, nil
+		})
+	}
+}
+
 func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now time.Time) {
 	// The server won't await address validation after the handshake is confirmed.
 	// This applies even if we didn't receive an ACK for a Handshake packet.

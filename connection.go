@@ -1721,6 +1721,12 @@ func (s *connection) handleCloseError(closeErr *closeError) {
 	}
 
 	s.streamsMap.CloseWithError(e)
+	// The streams released their own buffers above. In-flight STREAM frames are
+	// owned by the sent-packet history, and after this point no ACK or loss
+	// callback will return them, so hand their pooled buffers back explicitly.
+	if h, ok := s.sentPacketHandler.(interface{ ReleaseStreamFrames() }); ok {
+		h.ReleaseStreamFrames()
+	}
 	if s.datagramQueue != nil {
 		s.datagramQueue.CloseWithError(e)
 	}
