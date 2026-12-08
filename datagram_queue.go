@@ -255,6 +255,7 @@ func (h *datagramQueue) Pop() {
 // to maxDatagramRcvQueueLen on first overflow. Once the maximum is reached,
 // incoming datagrams are silently dropped.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
+	payloadLen := len(f.Data)
 	buf := getDatagramBufPool().Get()
 	if cap(buf) < len(f.Data) {
 		getDatagramBufPool().Put(buf)
@@ -291,8 +292,14 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 		}
 	}
 	h.rcvMx.Unlock()
-	if !queued && h.logger.Debug() {
-		h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", len(f.Data))
+	if !queued {
+		// The queue is at its cap: the datagram is dropped, but the receive
+		// pool buffer must still be returned (ReleaseDatagram never runs for
+		// a datagram nobody received).
+		getDatagramBufPool().Put(buf)
+		if h.logger.Debug() {
+			h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", payloadLen)
+		}
 	}
 }
 

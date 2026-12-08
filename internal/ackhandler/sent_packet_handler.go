@@ -233,6 +233,14 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now t
 			}
 			h.removeFromBytesInFlight(p)
 			h.appDataPackets.history.Remove(p.PacketNumber)
+			// Rejected 0-RTT data is never retransmitted and the packet is
+			// already out of the history, so ReleaseStreamFrames can no longer
+			// reach it: return the frames (and their pooled Data) here.
+			for _, f := range p.StreamFrames {
+				f.Frame.PutBack()
+			}
+			p.StreamFrames = nil
+			putPacket(p)
 			return true, nil
 		})
 	default:

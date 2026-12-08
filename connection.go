@@ -1613,6 +1613,10 @@ func (s *connection) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encr
 
 func (s *connection) handleDatagramFrame(f *wire.DatagramFrame) error {
 	if f.Length(s.version) > wire.MaxDatagramSize {
+		// The frame (and its pooled Data) is not going to be delivered to the
+		// queue: return it before closing the connection over the protocol
+		// violation.
+		wire.PutDatagramFrame(f)
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: "DATAGRAM frame too large",

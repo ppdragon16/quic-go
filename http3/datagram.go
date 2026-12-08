@@ -11,6 +11,7 @@ const streamDatagramQueueLen = 32
 
 type datagrammer struct {
 	sendDatagram func([]byte) error
+	release      func([]byte)
 
 	hasData chan struct{}
 	queue   [][]byte // TODO: use a ring buffer
@@ -20,9 +21,14 @@ type datagrammer struct {
 	receiveErr error
 }
 
-func newDatagrammer(sendDatagram func([]byte) error) *datagrammer {
+func newDatagrammer(sendDatagram func([]byte) error, release ...func([]byte)) *datagrammer {
+	rel := func([]byte) {}
+	if len(release) > 0 && release[0] != nil {
+		rel = release[0]
+	}
 	return &datagrammer{
 		sendDatagram: sendDatagram,
+		release:      rel,
 		hasData:      make(chan struct{}, 1),
 	}
 }
@@ -53,6 +59,19 @@ func (d *datagrammer) Send(b []byte) error {
 	return d.sendDatagram(b)
 }
 
+// releaseQueued returns datagrams that were received but never consumed.
+// Called when the stream is cleared: Receive can no longer be called, and the
+// pool buffers would otherwise wait for the GC.
+func (d *datagrammer) releaseQueued() {
+	d.mx.Lock()
+	queued := d.queue
+	d.queue = nil
+	d.mx.Unlock()
+	for _, b := range queued {
+		d.release(b)
+	}
+}
+
 func (d *datagrammer) signalHasData() {
 	select {
 	case d.hasData <- struct{}{}:
@@ -60,18 +79,22 @@ func (d *datagrammer) signalHasData() {
 	}
 }
 
-func (d *datagrammer) enqueue(data []byte) {
+// enqueue stores data for Receive. The caller hands over ownership of the
+// buffer; enqueue reports whether it was accepted, and a rejected datagram
+// must be released by the caller.
+func (d *datagrammer) enqueue(data []byte) bool {
 	d.mx.Lock()
 	defer d.mx.Unlock()
 
 	if d.receiveErr != nil {
-		return
+		return false
 	}
 	if len(d.queue) >= streamDatagramQueueLen {
-		return
+		return false
 	}
 	d.queue = append(d.queue, data)
 	d.signalHasData()
+	return true
 }
 
 func (d *datagrammer) Receive(ctx context.Context) ([]byte, error) {

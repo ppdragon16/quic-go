@@ -355,6 +355,7 @@ var _ = Describe("Connection", func() {
 
 		It("closes the connection if it can't parse the quarter stream ID", func() {
 			qconn.EXPECT().ReceiveDatagram(gomock.Any()).Return([]byte{128}, nil) // return an invalid varint
+			qconn.EXPECT().ReleaseDatagram([]byte{128})
 			done := make(chan struct{})
 			qconn.EXPECT().CloseWithError(qerr.ApplicationErrorCode(ErrCodeDatagramError), gomock.Any()).Do(func(qerr.ApplicationErrorCode, string) error {
 				close(done)
@@ -370,6 +371,7 @@ var _ = Describe("Connection", func() {
 		It("closes the connection if the quarter stream ID is invalid", func() {
 			b := quicvarint.Append([]byte{}, maxQuarterStreamID+1)
 			qconn.EXPECT().ReceiveDatagram(gomock.Any()).Return(b, nil)
+			qconn.EXPECT().ReleaseDatagram(b).AnyTimes()
 			done := make(chan struct{})
 			qconn.EXPECT().CloseWithError(qerr.ApplicationErrorCode(ErrCodeDatagramError), gomock.Any()).Do(func(qerr.ApplicationErrorCode, string) error {
 				close(done)
@@ -388,10 +390,16 @@ var _ = Describe("Connection", func() {
 			b := quicvarint.Append([]byte{}, strID/4)
 			b = append(b, []byte("foobar")...)
 			delivered := make(chan struct{})
+			var recvCalls int
 			qconn.EXPECT().ReceiveDatagram(gomock.Any()).DoAndReturn(func(context.Context) ([]byte, error) {
+				recvCalls++
+				if recvCalls > 1 {
+					return nil, errors.New("test done")
+				}
 				close(delivered)
 				return b, nil
-			})
+			}).AnyTimes()
+			qconn.EXPECT().ReleaseDatagram(gomock.Any()).AnyTimes()
 			go func() {
 				defer GinkgoRecover()
 				conn.handleUnidirectionalStreams(nil)

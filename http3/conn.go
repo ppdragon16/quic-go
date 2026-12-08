@@ -91,11 +91,14 @@ func (c *connection) onIdleTimer() {
 
 func (c *connection) clearStream(id quic.StreamID) {
 	c.streamMx.Lock()
-	defer c.streamMx.Unlock()
-
+	dg := c.streams[id]
 	delete(c.streams, id)
 	if c.idleTimeout > 0 && len(c.streams) == 0 {
 		c.idleTimer.Reset(c.idleTimeout)
+	}
+	c.streamMx.Unlock()
+	if dg != nil {
+		dg.releaseQueued()
 	}
 }
 
@@ -110,7 +113,7 @@ func (c *connection) openRequestStream(
 	if err != nil {
 		return nil, err
 	}
-	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) })
+	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = datagrams
 	c.streamMx.Unlock()
@@ -145,7 +148,7 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 	if err != nil {
 		return nil, nil, err
 	}
-	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) })
+	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
 	if c.perspective == protocol.PerspectiveServer {
 		strID := str.StreamID()
 		c.streamMx.Lock()
@@ -298,10 +301,12 @@ func (c *connection) receiveDatagrams() error {
 		}
 		quarterStreamID, n, err := quicvarint.Parse(b)
 		if err != nil {
+			c.Connection.ReleaseDatagram(b)
 			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
 			return fmt.Errorf("could not read quarter stream id: %w", err)
 		}
 		if quarterStreamID > maxQuarterStreamID {
+			c.Connection.ReleaseDatagram(b)
 			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
 			return fmt.Errorf("invalid quarter stream id: %w", err)
 		}
@@ -313,10 +318,17 @@ func (c *connection) receiveDatagrams() error {
 			// routed, but dropping the receive loop would silently kill
 			// datagram delivery for every other stream on this connection.
 			c.streamMx.Unlock()
+			c.Connection.ReleaseDatagram(b)
 			continue
 		}
 		c.streamMx.Unlock()
-		dg.enqueue(b[n:])
+		// Keep the pooled buffer's cap: ReleaseDatagram only returns buffers
+		// whose cap is MaxPacketBufferSize, and b[n:] would shrink it. Move
+		// the payload to the front instead.
+		payload := b[:copy(b, b[n:])]
+		if !dg.enqueue(payload) {
+			c.Connection.ReleaseDatagram(payload)
+		}
 	}
 }
 
