@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	mrand "math/rand"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/utils"
 	"github.com/daeuniverse/quic-go/logging"
-	"github.com/daeuniverse/quic-go/metrics"
 	"github.com/daeuniverse/quic-go/qlog"
 
 	"github.com/stretchr/testify/require"
@@ -24,10 +24,10 @@ import (
 func TestTracerHandshake(t *testing.T) {
 	addTracers := func(pers protocol.Perspective, conf *quic.Config) *quic.Config {
 		enableQlog := mrand.Int()%2 != 0
-		enableMetrics := mrand.Int()%2 != 0
-		enableCustomTracer := mrand.Int()%2 != 0
+		enableFirstCustom := mrand.Int()%2 != 0
+		enableSecondCustom := mrand.Int()%2 != 0
 
-		t.Logf("%s using qlog: %t, metrics: %t, custom: %t", pers, enableQlog, enableMetrics, enableCustomTracer)
+		t.Logf("%s using qlog: %t, custom: %t, second custom: %t", pers, enableQlog, enableFirstCustom, enableSecondCustom)
 
 		var tracerConstructors []func(context.Context, logging.Perspective, quic.ConnectionID) *logging.ConnectionTracer
 		if enableQlog {
@@ -40,12 +40,23 @@ func TestTracerHandshake(t *testing.T) {
 				return qlog.NewConnectionTracer(utils.NewBufferedWriteCloser(bufio.NewWriter(&bytes.Buffer{}), io.NopCloser(nil)), p, connID)
 			})
 		}
-		if enableMetrics {
-			tracerConstructors = append(tracerConstructors, metrics.DefaultConnectionTracer)
-		}
-		if enableCustomTracer {
+		// Two independent custom tracers keep the multiplexing path covered now
+		// that the Prometheus-backed tracer package is gone: one empty, one
+		// that records a couple of events.
+		if enableFirstCustom {
 			tracerConstructors = append(tracerConstructors, func(context.Context, logging.Perspective, quic.ConnectionID) *logging.ConnectionTracer {
 				return &logging.ConnectionTracer{}
+			})
+		}
+		if enableSecondCustom {
+			tracerConstructors = append(tracerConstructors, func(_ context.Context, p logging.Perspective, connID quic.ConnectionID) *logging.ConnectionTracer {
+				return &logging.ConnectionTracer{
+					StartedConnection: func(_ net.Addr, _ net.Addr, _, _ quic.ConnectionID) {
+						_ = p
+						_ = connID
+					},
+					ClosedConnection: func(error) {},
+				}
 			})
 		}
 		c := conf.Clone()
