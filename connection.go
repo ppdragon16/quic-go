@@ -2038,11 +2038,22 @@ func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	}
 }
 
+// maxGSOSegments caps how many packets one UDP_SEGMENT send merges. Linux
+// rejects more than 128 segments (UDP_MAX_SEGMENTS) with EINVAL, which the
+// send conn takes as "no GSO on this path": it resends the batch one packet per
+// syscall and drops GSO for the rest of the connection. The buffer bound alone
+// does not keep a batch under that: 20 KiB hold hundreds of the short packets
+// DATAGRAM traffic produces. Half the kernel's limit leaves room for drivers
+// with a lower one, and 64 packets still amortize the syscall.
+const maxGSOSegments = 64
+
 func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	maxSize := s.maxPacketSize()
 
 	ecn := s.sentPacketHandler.ECNMode(true)
 	var segSize protocol.ByteCount
+	// segments counts the packets merged into the batch in buf.
+	var segments int
 	for {
 		// Each GSO batch gets its own buffer: sendQueue.Send hands the
 		// buffer to the send goroutine (async write + Release), so the
@@ -2076,6 +2087,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 				// The first packet of the batch determines the segment size.
 				segSize = size
 			}
+			if err == nil {
+				segments++
+			}
 
 			if !dontSendMore {
 				sendMode := s.sentPacketHandler.SendMode(now)
@@ -2099,7 +2113,8 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			//    packets.
 			// 3. The next packet will have the same ECN marking
 			// 4. We still have enough space for another segment in the buffer
-			if !dontSendMore && segSize > 0 && size == segSize && nextECN == ecn && buf.Len()+segSize <= buf.Cap() {
+			// 5. The kernel accepts the segment count (see maxGSOSegments)
+			if !dontSendMore && segSize > 0 && size == segSize && nextECN == ecn && segments < maxGSOSegments && buf.Len()+segSize <= buf.Cap() {
 				continue
 			}
 
@@ -2107,6 +2122,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// Reset the batch state: the next batch starts fresh and its
 			// first packet determines the new segment size.
 			segSize = 0
+			segments = 0
 			ecn = nextECN
 
 			if dontSendMore {
