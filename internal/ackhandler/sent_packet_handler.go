@@ -417,10 +417,13 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		return false, err
 	}
 	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
+	cex, isEx := cc.(congestion.SendAlgorithmEx)
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight && !p.declaredLost {
-			cc.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			if !isEx {
+				cc.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			}
 			h.ackedPacketsInfo = append(h.ackedPacketsInfo, congestionExt.AckedPacketInfo{
 				PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
 				BytesAcked:   congestionExt.ByteCount(p.Length),
@@ -433,8 +436,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		putPacket(p)
 	}
 
-	if cex, ok := cc.(congestion.SendAlgorithmEx); ok &&
-		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
+	if isEx && (len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
 		// A controller rebuilds its in-flight count as priorInFlight minus the
 		// reported bytes. Path MTU probes left in-flight without being
 		// congestion losses, so they are deducted here instead of being
@@ -686,6 +688,7 @@ func (h *sentPacketHandler) detectLostPackets(now time.Time, encLevel protocol.E
 	lostSendTime := now.Add(-lossDelay)
 
 	cc := h.getCongestionControl()
+	_, isEx := cc.(congestion.SendAlgorithmEx)
 
 	priorInFlight := h.bytesInFlight
 	err = pnSpace.history.Iterate(func(p *packet) (bool, error) {
@@ -734,7 +737,9 @@ func (h *sentPacketHandler) detectLostPackets(now time.Time, encLevel protocol.E
 					// event as congestion.
 					probeBytesLost += p.Length
 				} else {
-					cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
+					if !isEx {
+						cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
+					}
 					h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 						PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
 						BytesLost:    congestionExt.ByteCount(p.Length),

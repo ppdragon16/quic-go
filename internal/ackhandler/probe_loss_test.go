@@ -170,6 +170,34 @@ func TestTimeBasedLossCallsOnCongestionEventEx(t *testing.T) {
 	if got, want := ev.controllerInFlight(), congestionExt.ByteCount(h.bytesInFlight); got != want {
 		t.Fatalf("controller in-flight = %d, handler = %d", got, want)
 	}
+	if len(cc.losses) != 0 {
+		t.Fatalf("SendAlgorithmEx controller received legacy OnCongestionEvent losses: %v", cc.losses)
+	}
+}
+
+func TestSendAlgorithmExSkipsLegacyLossCallbackOnAckLoss(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newSentPacketHandler(0, 1200, &utils.RTTStats{}, true, false, protocol.PerspectiveServer, nil, utils.DefaultLogger, nil)
+	h.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
+	h.DropPackets(protocol.EncryptionInitial, now)
+	h.DropPackets(protocol.EncryptionHandshake, now)
+	cc := &recordingCC{}
+	h.SetCongestionControl(cc)
+
+	var pns [4]protocol.PacketNumber
+	for i := range pns {
+		pns[i] = h.PopPacketNumber(protocol.Encryption1RTT)
+		h.SentPacket(now, pns[i], protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+	}
+	if _, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[3])}, protocol.Encryption1RTT, now.Add(10*time.Millisecond)); err != nil {
+		t.Fatalf("ReceivedAck: %v", err)
+	}
+	if len(cc.losses) != 0 {
+		t.Fatalf("SendAlgorithmEx controller received legacy OnCongestionEvent losses: %v", cc.losses)
+	}
+	if len(cc.events) != 1 || len(cc.events[0].lost) != 1 || protocol.PacketNumber(cc.events[0].lost[0].PacketNumber) != pns[0] {
+		t.Fatalf("unexpected OnCongestionEventEx events: %+v", cc.events)
+	}
 }
 
 func TestReceivedAckConcurrentSetCongestionControl(t *testing.T) {
