@@ -164,10 +164,10 @@ func TestDatagramLoss(t *testing.T) {
 	require.NoError(t, err)
 	defer proxy.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(numDatagrams*time.Millisecond))
-	defer cancel()
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), scaleDuration(time.Second))
+	defer cancelDial()
 	clientConn, err := quic.Dial(
-		ctx,
+		dialCtx,
 		newUPDConnLocalhost(t),
 		proxy.LocalAddr(),
 		getTLSClientConfig(),
@@ -176,16 +176,19 @@ func TestDatagramLoss(t *testing.T) {
 	require.NoError(t, err)
 	defer clientConn.CloseWithError(0, "")
 
-	serverConn, err := server.Accept(ctx)
+	serverConn, err := server.Accept(dialCtx)
 	require.NoError(t, err)
 	defer serverConn.CloseWithError(0, "")
+
+	rcvCtx, cancelRcv := context.WithCancel(context.Background())
+	defer cancelRcv()
 
 	var clientDatagrams, serverDatagrams int
 	clientErrChan := make(chan error, 1)
 	go func() {
 		defer close(clientErrChan)
 		for {
-			if _, err := clientConn.ReceiveDatagram(ctx); err != nil {
+			if _, err := clientConn.ReceiveDatagram(rcvCtx); err != nil {
 				clientErrChan <- err
 				return
 			}
@@ -200,11 +203,16 @@ func TestDatagramLoss(t *testing.T) {
 		time.Sleep(scaleDuration(time.Millisecond / 2))
 	}
 
+	// Start the drain window only after all datagrams have been queued so
+	// timer slack in the send loop cannot cut off ReceiveDatagram mid-send.
+	drainTimer := time.AfterFunc(scaleDuration(10*rtt), cancelRcv)
+	defer drainTimer.Stop()
+
 	serverErrChan := make(chan error, 1)
 	go func() {
 		defer close(serverErrChan)
 		for {
-			if _, err := serverConn.ReceiveDatagram(ctx); err != nil {
+			if _, err := serverConn.ReceiveDatagram(rcvCtx); err != nil {
 				serverErrChan <- err
 				return
 			}
@@ -214,13 +222,13 @@ func TestDatagramLoss(t *testing.T) {
 
 	select {
 	case err := <-clientErrChan:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(scaleDuration(5 * numDatagrams * time.Millisecond)):
 		t.Fatal("timeout")
 	}
 	select {
 	case err := <-serverErrChan:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(scaleDuration(5 * numDatagrams * time.Millisecond)):
 		t.Fatal("timeout")
 	}
