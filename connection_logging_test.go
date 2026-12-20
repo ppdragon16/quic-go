@@ -67,6 +67,17 @@ func TestConnectionLoggingDatagramFrame(t *testing.T) {
 }
 
 func TestConnectionLoggingOtherFrames(t *testing.T) {
-	f := toLoggingFrame(&wire.MaxDataFrame{MaximumData: 1234})
+	orig := &wire.MaxDataFrame{MaximumData: 1234}
+	f := toLoggingFrame(orig)
+	// Mutating the parser's reused struct must not alter the logged frame.
+	orig.MaximumData = 9999
 	require.Equal(t, &logging.MaxDataFrame{MaximumData: 1234}, f)
+
+	msd := &wire.MaxStreamDataFrame{StreamID: 4, MaximumStreamData: 100}
+	f1 := toLoggingFrame(msd)
+	msd.StreamID = 8
+	msd.MaximumStreamData = 200
+	f2 := toLoggingFrame(msd)
+	require.Equal(t, &logging.MaxStreamDataFrame{StreamID: 4, MaximumStreamData: 100}, f1)
+	require.Equal(t, &logging.MaxStreamDataFrame{StreamID: 8, MaximumStreamData: 200}, f2)
 }

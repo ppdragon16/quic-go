@@ -34,6 +34,45 @@ func toLoggingFrame(frame wire.Frame) logging.Frame {
 		return &logging.DatagramFrame{
 			Length: logging.ByteCount(len(f.Data)),
 		}
+	// FrameParser reuses embedded structs for the frames below across calls;
+	// copy them so multiple frames in one packet (or a tracer retaining logged
+	// frames across packets) do not alias or race.
+	case *wire.MaxDataFrame:
+		cp := *f
+		return &cp
+	case *wire.MaxStreamDataFrame:
+		cp := *f
+		return &cp
+	case *wire.MaxStreamsFrame:
+		cp := *f
+		return &cp
+	case *wire.DataBlockedFrame:
+		cp := *f
+		return &cp
+	case *wire.StreamDataBlockedFrame:
+		cp := *f
+		return &cp
+	case *wire.StreamsBlockedFrame:
+		cp := *f
+		return &cp
+	case *wire.ResetStreamFrame:
+		cp := *f
+		return &cp
+	case *wire.StopSendingFrame:
+		cp := *f
+		return &cp
+	case *wire.RetireConnectionIDFrame:
+		cp := *f
+		return &cp
+	case *wire.PathChallengeFrame:
+		cp := *f
+		return &cp
+	case *wire.PathResponseFrame:
+		cp := *f
+		return &cp
+	case *wire.ConnectionCloseFrame:
+		cp := *f
+		return &cp
 	default:
 		return logging.Frame(frame)
 	}
