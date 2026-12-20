@@ -68,10 +68,11 @@ var ErrDatagramQueueFullTimeout = errors.New("datagram send queue full: timed ou
 // pressure); with it, buffers are reused and only the ones actually in flight
 // are live.
 //
-// A bounded channel is used instead of sync.Pool: sync.Pool boxes []byte into
-// an interface on every Put/Get (a 24B slice-header escape allocation per
-// datagram), and it has no upper bound, so a burst can pin arbitrarily many
-// buffers until the next GC. The channel pool is allocation-free and capped.
+// A sharded, bounded LIFO pool (utils.Pool) is used instead of sync.Pool or a
+// single channel: sync.Pool boxes []byte into an interface on every Put/Get and
+// is emptied at every GC, while a single channel contends on one mutex across
+// cores. utils.Pool spreads callers across 8 cache-line-isolated LIFO shards,
+// survives GC, avoids interface boxing, and preserves the exact max cap.
 var datagramBufPool *datagramBufPoolT
 var datagramBufPoolOnce sync.Once
 
@@ -86,25 +87,24 @@ func getDatagramBufPool() *datagramBufPoolT {
 }
 
 type datagramBufPoolT struct {
-	ch chan []byte
+	pool *utils.Pool[[]byte]
 }
 
 func newDatagramBufPool() *datagramBufPoolT {
-	p := &datagramBufPoolT{ch: make(chan []byte, maxDatagramBufPoolLen)}
+	p := &datagramBufPoolT{
+		pool: utils.NewPool(func() []byte {
+			return make([]byte, 0, protocol.MaxPacketBufferSize)
+		}, maxDatagramBufPoolLen),
+	}
 	// warm the pool so the first bursts don't all allocate
 	for i := 0; i < maxDatagramBufPoolLen/4; i++ {
-		p.ch <- make([]byte, 0, protocol.MaxPacketBufferSize)
+		p.pool.Put(make([]byte, 0, protocol.MaxPacketBufferSize))
 	}
 	return p
 }
 
 func (p *datagramBufPoolT) Get() []byte {
-	select {
-	case b := <-p.ch:
-		return b[:0]
-	default:
-		return make([]byte, 0, protocol.MaxPacketBufferSize)
-	}
+	return p.pool.Get()[:0]
 }
 
 func (p *datagramBufPoolT) Put(b []byte) {
@@ -113,11 +113,7 @@ func (p *datagramBufPoolT) Put(b []byte) {
 		// reclaim it instead of pinning a large allocation in the pool.
 		return
 	}
-	select {
-	case p.ch <- b:
-	default:
-		// pool full: drop the buffer, GC reclaims it
-	}
+	p.pool.Put(b[:0])
 }
 
 type datagramQueue struct {
@@ -234,6 +230,11 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		}
 		h.sendMx.Lock()
 	}
+}
+
+// HasData reports lock-free whether at least one DATAGRAM frame is queued for sending.
+func (h *datagramQueue) HasData() bool {
+	return h.sendLen.Load() > 0
 }
 
 // Peek gets the next DATAGRAM frame for sending.

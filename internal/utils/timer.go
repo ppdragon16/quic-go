@@ -24,6 +24,12 @@ func (t *Timer) Chan() <-chan time.Time {
 
 // Reset the timer, no matter whether the value was read or not
 func (t *Timer) Reset(deadline time.Time) {
+	t.ResetWithNow(deadline, time.Time{})
+}
+
+// ResetWithNow resets the timer using the caller's timestamp now instead of
+// calling time.Now() internally. If now is zero, time.Until(deadline) is used.
+func (t *Timer) ResetWithNow(deadline, now time.Time) {
 	if deadline.Equal(t.deadline) && !t.read {
 		// No need to reset the timer
 		return
@@ -35,7 +41,13 @@ func (t *Timer) Reset(deadline time.Time) {
 	if deadline.IsZero() {
 		t.t.Stop()
 	} else {
-		t.t.Reset(time.Until(deadline))
+		var d time.Duration
+		if now.IsZero() {
+			d = time.Until(deadline)
+		} else {
+			d = deadline.Sub(now)
+		}
+		t.t.Reset(d)
 	}
 
 	t.read = false

@@ -961,3 +961,126 @@ func TestFrameSorter2ClearsStaleSlotRefs(t *testing.T) {
 		s.Release()
 	})
 }
+
+func assertTailAndGapInvariants(t *testing.T, s *frameSorter2) {
+	t.Helper()
+	if s.head == nil {
+		require.Nil(t, s.tail)
+		return
+	}
+	require.NotNil(t, s.tail)
+	require.Nil(t, s.head.prev)
+	require.Nil(t, s.tail.next)
+
+	// Walk the list to verify tail pointer, prev/next links, ordering, and gapCount.
+	var prev *frameChunk
+	cur := s.head
+	prevEnd := s.readPos
+	gaps := 0
+	for cur != nil {
+		require.Equal(t, prev, cur.prev)
+		require.Greater(t, cur.len, 0)
+		for i := 0; i < cur.len; i++ {
+			e := cur.entry(i)
+			require.GreaterOrEqual(t, e.offset, prevEnd)
+			if e.offset > prevEnd {
+				gaps++
+			}
+			prevEnd = e.offsetEnd()
+		}
+		prev = cur
+		cur = cur.next
+	}
+	require.Equal(t, prev, s.tail)
+	if prevEnd < protocol.MaxByteCount {
+		gaps++
+	}
+	require.Equal(t, gaps, s.gapCount)
+}
+
+func TestFrameSorter2TailFastPathInvariants(t *testing.T) {
+	t.Run("chunk-mode sequential tail insertions across multiple chunks", func(t *testing.T) {
+		s := newFrameSorter2()
+		// Spill from fastQueue into chunk mode by pushing > seqBufCap sequential frames.
+		const total = seqBufCap + frameChunkSize*3 + 7
+		for i := 0; i < total; i++ {
+			off := protocol.ByteCount(i * 4)
+			require.NoError(t, s.Push([]byte{byte(i), byte(i >> 8), 'a', 'b'}, off, nil))
+			assertTailAndGapInvariants(t, s)
+		}
+		require.NotNil(t, s.head)
+		require.NotNil(t, s.tail)
+		require.Equal(t, 1, s.gapCount) // only trailing gap
+
+		// Pop everything and verify exact byte stream and tail cleanup.
+		for i := 0; i < total; i++ {
+			off, data, _ := s.Pop()
+			require.Equal(t, protocol.ByteCount(i*4), off)
+			require.Equal(t, []byte{byte(i), byte(i >> 8), 'a', 'b'}, data)
+			assertTailAndGapInvariants(t, s)
+		}
+		require.Nil(t, s.head)
+		require.Nil(t, s.tail)
+		require.Equal(t, 1, s.gapCount)
+	})
+
+	t.Run("gapped tail insertions, middle splits, merges, and gap limit", func(t *testing.T) {
+		s := newFrameSorter2()
+		// Push gapped frames across multiple chunks (hitting the O(1) tail fast path).
+		const count = frameChunkSize*3 + 5
+		for i := 0; i < count; i++ {
+			// Gaps at [0,10), [14,20), [24,30), ...
+			off := protocol.ByteCount((i + 1) * 10)
+			require.NoError(t, s.Push([]byte("1234"), off, nil))
+			assertTailAndGapInvariants(t, s)
+		}
+		// 1 leading gap + (count-1) inter-frame gaps + 1 trailing gap = count + 1
+		require.Equal(t, count+1, s.gapCount)
+
+		// Fill a gap inside the tail chunk to trigger a splitChunk on the tail chunk.
+		tailFirstOff := s.tail.first().offset
+		for fill := tailFirstOff + 4; s.tail.len < frameChunkSize; fill += 10 {
+			// Push contiguous tail frames until tail is full, then insert inside tail.
+			nextTail := s.tail.last().offsetEnd()
+			require.NoError(t, s.Push([]byte("x"), nextTail, nil))
+			assertTailAndGapInvariants(t, s)
+		}
+		// Insert inside the full tail chunk to exercise splitChunk updating s.tail.
+		require.NoError(t, s.Push([]byte("yyyyyy"), tailFirstOff+4, nil))
+		assertTailAndGapInvariants(t, s)
+
+		// Fill all remaining gaps from 0 to tail.last().offsetEnd() and Pop everything.
+		targetEnd := s.tail.last().offsetEnd()
+		require.NoError(t, s.Push(make([]byte, targetEnd), 0, nil))
+		assertTailAndGapInvariants(t, s)
+		require.Equal(t, 1, s.gapCount)
+
+		var totalRead protocol.ByteCount
+		for {
+			off, data, _ := s.Pop()
+			if data == nil {
+				break
+			}
+			require.Equal(t, totalRead, off)
+			totalRead += protocol.ByteCount(len(data))
+			assertTailAndGapInvariants(t, s)
+		}
+		require.Equal(t, targetEnd, totalRead)
+		require.Nil(t, s.head)
+		require.Nil(t, s.tail)
+
+		// Verify gap limit on the O(1) tail fast path.
+		s2 := newFrameSorter2()
+		for i := 1; i <= protocol.MaxStreamFrameSorterGaps-1; i++ {
+			require.NoError(t, s2.Push([]byte("a"), protocol.ByteCount(i*10), nil))
+		}
+		assertTailAndGapInvariants(t, s2)
+		f := wire.GetStreamFrame()
+		f.Data = append(f.Data, 'b')
+		err := s2.Push(f.Data, protocol.ByteCount(protocol.MaxStreamFrameSorterGaps*10), f)
+		require.EqualError(t, err, "too many gaps in received data")
+		assertTailAndGapInvariants(t, s2)
+		s2.Release()
+		require.Nil(t, s2.tail)
+	})
+}

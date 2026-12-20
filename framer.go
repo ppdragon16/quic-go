@@ -130,81 +130,96 @@ func (f *framer) Append(
 	now time.Time,
 	v protocol.Version,
 ) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
-	f.controlFrameMutex.Lock()
-	frames, controlFrameLen := f.appendControlFrames(frames, maxLen, now, v)
-	maxLen -= controlFrameLen
+	var controlFrameLen protocol.ByteCount
+	if f.hasControlFrames.Load() {
+		f.controlFrameMutex.Lock()
+		frames, controlFrameLen = f.appendControlFrames(frames, maxLen, now, v)
+		f.updateHasControlFrames()
+		f.controlFrameMutex.Unlock()
+		maxLen -= controlFrameLen
+	}
 
 	var lastFrame ackhandler.StreamFrame
 	var streamFrameLen protocol.ByteCount
-	f.mutex.Lock()
-	// pop STREAM frames, until less than 128 bytes are left in the packet.
-	// Streams of a lower urgency are served first.
-	mask := f.activeUrgencyMask.Load()
-	newMask := mask
-	for mask != 0 && protocol.MinStreamFrameSize <= maxLen {
-		urgency := bits.TrailingZeros32(mask)
-		mask &^= 1 << uint(urgency)
-		bucket := &f.streamQueue[urgency]
-		numActiveStreams := bucket.Len()
+	var deferredStreamBlocked *wire.StreamDataBlockedFrame
+	var deferredDataBlocked *wire.DataBlockedFrame
 
-		for range numActiveStreams {
-			if protocol.MinStreamFrameSize > maxLen {
-				break
-			}
-			sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
-			if sf.Frame != nil {
-				if cap(streamFrames) == 0 {
-					streamFrames = ackhandler.GetStreamFrames()
-				}
-				streamFrames = append(streamFrames, sf)
-				maxLen -= sf.Frame.Length(v)
-				lastFrame = sf
-				streamFrameLen += sf.Frame.Length(v)
-			}
-			// If the stream just became blocked on stream flow control, attempt to pack the
-			// STREAM_DATA_BLOCKED into the same packet.
-			if blocked != nil {
-				l := blocked.Length(v)
-				// In case it doesn't fit, queue it for the next packet.
-				if maxLen < l {
-					f.controlFrames = append(f.controlFrames, blocked)
+	if f.activeUrgencyMask.Load() != 0 && protocol.MinStreamFrameSize <= maxLen {
+		f.mutex.Lock()
+		// pop STREAM frames, until less than 128 bytes are left in the packet.
+		// Streams of a lower urgency are served first.
+		mask := f.activeUrgencyMask.Load()
+		newMask := mask
+		for mask != 0 && protocol.MinStreamFrameSize <= maxLen {
+			urgency := bits.TrailingZeros32(mask)
+			mask &^= 1 << uint(urgency)
+			bucket := &f.streamQueue[urgency]
+			numActiveStreams := bucket.Len()
+
+			for range numActiveStreams {
+				if protocol.MinStreamFrameSize > maxLen {
 					break
 				}
+				sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
+				if sf.Frame != nil {
+					if cap(streamFrames) == 0 {
+						streamFrames = ackhandler.GetStreamFrames()
+					}
+					streamFrames = append(streamFrames, sf)
+					maxLen -= sf.Frame.Length(v)
+					lastFrame = sf
+					streamFrameLen += sf.Frame.Length(v)
+				}
+				// If the stream just became blocked on stream flow control, attempt to pack the
+				// STREAM_DATA_BLOCKED into the same packet.
+				if blocked != nil {
+					l := blocked.Length(v)
+					// In case it doesn't fit, queue it for the next packet.
+					if maxLen < l {
+						deferredStreamBlocked = blocked
+						break
+					}
+					if cap(frames) == 0 {
+						frames = ackhandler.GetFrames()
+					}
+					frames = append(frames, ackhandler.Frame{Frame: blocked})
+					maxLen -= l
+					controlFrameLen += l
+				}
+			}
+			if bucket.Len() == 0 {
+				newMask &^= 1 << uint(urgency)
+			}
+		}
+		if newMask != f.activeUrgencyMask.Load() {
+			f.activeUrgencyMask.Store(newMask)
+		}
+
+		// The only way to become blocked on connection-level flow control is by sending STREAM frames.
+		if isBlocked, offset := f.connFlowController.IsNewlyBlocked(); isBlocked {
+			blocked := &wire.DataBlockedFrame{MaximumData: offset}
+			l := blocked.Length(v)
+			// In case it doesn't fit, queue it for the next packet.
+			if maxLen >= l {
 				if cap(frames) == 0 {
 					frames = ackhandler.GetFrames()
 				}
 				frames = append(frames, ackhandler.Frame{Frame: blocked})
-				maxLen -= l
 				controlFrameLen += l
+			} else {
+				deferredDataBlocked = blocked
 			}
 		}
-		if bucket.Len() == 0 {
-			newMask &^= 1 << uint(urgency)
-		}
-	}
-	if newMask != f.activeUrgencyMask.Load() {
-		f.activeUrgencyMask.Store(newMask)
+
+		f.mutex.Unlock()
 	}
 
-	// The only way to become blocked on connection-level flow control is by sending STREAM frames.
-	if isBlocked, offset := f.connFlowController.IsNewlyBlocked(); isBlocked {
-		blocked := &wire.DataBlockedFrame{MaximumData: offset}
-		l := blocked.Length(v)
-		// In case it doesn't fit, queue it for the next packet.
-		if maxLen >= l {
-			if cap(frames) == 0 {
-				frames = ackhandler.GetFrames()
-			}
-			frames = append(frames, ackhandler.Frame{Frame: blocked})
-			controlFrameLen += l
-		} else {
-			f.controlFrames = append(f.controlFrames, blocked)
-		}
+	if deferredStreamBlocked != nil {
+		f.QueueControlFrame(deferredStreamBlocked)
 	}
-
-	f.mutex.Unlock()
-	f.updateHasControlFrames()
-	f.controlFrameMutex.Unlock()
+	if deferredDataBlocked != nil {
+		f.QueueControlFrame(deferredDataBlocked)
+	}
 
 	if lastFrame.Frame != nil {
 		// account for the smaller size of the last STREAM frame

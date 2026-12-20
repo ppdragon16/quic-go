@@ -553,6 +553,8 @@ func (s *connection) run() error {
 	}
 
 	var sendQueueAvailable <-chan struct{}
+	var now time.Time
+	var rxBatch [32]receivedPacket
 
 runLoop:
 	for {
@@ -566,7 +568,8 @@ runLoop:
 		default:
 		}
 
-		s.maybeResetTimer()
+		s.maybeResetTimer(now)
+		now = time.Time{}
 
 		var processedUndecryptablePacket bool
 		if len(s.undecryptablePacketsToProcess) > 0 {
@@ -590,7 +593,11 @@ runLoop:
 			case closeErr = <-s.closeChan:
 				break runLoop
 			case <-s.timer.Chan():
-				s.timer.SetRead()
+				var early bool
+				now, early = s.timer.HandleFired()
+				if early {
+					continue
+				}
 				// We do all the interesting stuff after the switch statement, so
 				// nothing to see here.
 			case <-s.sendingScheduled:
@@ -598,34 +605,49 @@ runLoop:
 				// nothing to see here.
 			case <-sendQueueAvailable:
 			case <-s.receivedPackets.Chan():
-				firstPacket, ok := s.receivedPackets.Pop()
-				if !ok {
-					continue
-				}
-				wasProcessed := s.handlePacketImpl(firstPacket)
-				// Don't set timers and send packets if the packet made us close the connection.
-				select {
-				case closeErr = <-s.closeChan:
-					break runLoop
-				default:
+				var wasProcessed bool
+				if !s.handshakeComplete {
+					firstPacket, ok := s.receivedPackets.Pop()
+					if !ok {
+						continue
+					}
+					wasProcessed = s.handlePacketImpl(firstPacket)
+					// Don't set timers and send packets if the packet made us close the connection.
+					select {
+					case closeErr = <-s.closeChan:
+						break runLoop
+					default:
+					}
 				}
 				if s.handshakeComplete {
-					// Now process all packets in the receivedPackets queue.
-					// Limit the number of packets to the current queue length,
-					// so we eventually get a chance to send out an ACK when receiving a lot of packets.
-					numPackets := s.receivedPackets.Len()
-					for i := 0; i < numPackets; i++ {
-						p, ok := s.receivedPackets.Pop()
-						if !ok {
+					// Drain packets currently in the queue in batches, limiting
+					// to the queue length observed at entry so we eventually get
+					// a chance to send out an ACK when receiving a lot of packets.
+					remaining := s.receivedPackets.Len()
+					for remaining > 0 {
+						n := s.receivedPackets.PopBatch(rxBatch[:min(remaining, len(rxBatch))])
+						if n == 0 {
 							break
 						}
-						if processed := s.handlePacketImpl(p); processed {
-							wasProcessed = true
-						}
-						select {
-						case closeErr = <-s.closeChan:
-							break runLoop
-						default:
+						remaining -= n
+						for i := 0; i < n; i++ {
+							p := rxBatch[i]
+							rxBatch[i] = receivedPacket{}
+							if processed := s.handlePacketImpl(p); processed {
+								wasProcessed = true
+							}
+							select {
+							case closeErr = <-s.closeChan:
+								for j := i + 1; j < n; j++ {
+									if b := rxBatch[j].buffer; b != nil {
+										b.Decrement()
+										b.MaybeRelease()
+									}
+									rxBatch[j] = receivedPacket{}
+								}
+								break runLoop
+							default:
+							}
 						}
 					}
 				}
@@ -643,7 +665,9 @@ runLoop:
 			}
 		}
 
-		now := time.Now()
+		if now.IsZero() {
+			now = time.Now()
+		}
 		if timeout := s.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && timeout.Before(now) {
 			// This could cause packets to be retransmitted.
 			// Check it before trying to send packets.
@@ -741,7 +765,7 @@ func (s *connection) nextKeepAliveTime() time.Time {
 	return s.lastPacketReceivedTime.Add(keepAliveInterval)
 }
 
-func (s *connection) maybeResetTimer() {
+func (s *connection) maybeResetTimer(now time.Time) {
 	var deadline time.Time
 	if !s.handshakeComplete {
 		deadline = s.creationTime.Add(s.config.handshakeTimeout())
@@ -756,11 +780,12 @@ func (s *connection) maybeResetTimer() {
 		}
 	}
 
-	s.timer.SetTimer(
+	s.timer.SetTimerWithNow(
 		deadline,
 		s.receivedPacketHandler.GetAlarmTimeout(),
 		s.sentPacketHandler.GetLossDetectionTimeout(),
 		s.pacingDeadline,
+		now,
 	)
 }
 
@@ -2016,7 +2041,7 @@ func (s *connection) sendPackets(now time.Time) error {
 func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	for {
 		ecn := s.sentPacketHandler.ECNMode(true)
-		buf, _, err := s.appendOneShortHeaderPacketLazy(nil, false, s.maxPacketSize(), ecn, now)
+		buf, _, moreToSend, err := s.appendOneShortHeaderPacketLazy(nil, false, s.maxPacketSize(), ecn, now)
 		if err != nil {
 			if buf != nil {
 				buf.Release()
@@ -2029,6 +2054,9 @@ func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 
 		s.sendQueue.Send(buf, 0, ecn)
 
+		if !moreToSend {
+			return nil
+		}
 		if s.sendQueue.WouldBlock() {
 			return nil
 		}
@@ -2081,8 +2109,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			}
 			var dontSendMore bool
 			var size protocol.ByteCount
+			var moreToSend bool
 			var err error
-			buf, size, err = s.appendOneShortHeaderPacketLazy(buf, true, packSize, ecn, now)
+			buf, size, moreToSend, err = s.appendOneShortHeaderPacketLazy(buf, true, packSize, ecn, now)
 			if err != nil {
 				if err != errNothingToPack {
 					if buf != nil {
@@ -2097,12 +2126,15 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 					return nil
 				}
 				dontSendMore = true
-			} else if segSize == 0 {
-				// The first packet of the batch determines the segment size.
-				segSize = size
-			}
-			if err == nil {
+			} else {
+				if segSize == 0 {
+					// The first packet of the batch determines the segment size.
+					segSize = size
+				}
 				segments++
+				if !moreToSend {
+					dontSendMore = true
+				}
 			}
 
 			if !dontSendMore {
@@ -2119,16 +2151,19 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			nextECN := s.sentPacketHandler.ECNMode(true)
 
 			// Append another packet if
-			// 1. The congestion controller and pacer allow sending more
-			// 2. The last packet appended is a full segment (segSize); a
+			// 1. The congestion controller, pacer, and packer allow sending more
+			// 2. This buffer is a GSO-sized large buffer (single-packet / non-batchable
+			//    sends check out a normal packet buffer and flush immediately so the
+			//    next batch can start fresh at full maxSize)
+			// 3. The last packet appended is a full segment (segSize); a
 			//    shorter packet is the batch's final segment, so it must not
 			//    be followed by anything. This extends the upstream
 			//    full-maxSize-only condition to uniformly smaller DATAGRAM
 			//    packets.
-			// 3. The next packet will have the same ECN marking
-			// 4. We still have enough space for another segment in the buffer
-			// 5. The kernel accepts the segment count (see maxGSOSegments)
-			if !dontSendMore && segSize > 0 && size == segSize && nextECN == ecn && segments < maxGSOSegments && buf.Len()+segSize <= buf.Cap() {
+			// 4. The next packet will have the same ECN marking
+			// 5. We still have enough space for another segment in the buffer
+			// 6. The kernel accepts the segment count (see maxGSOSegments)
+			if !dontSendMore && buf.Cap() == protocol.MaxLargePacketBufferSize && segSize > 0 && size == segSize && nextECN == ecn && segments < maxGSOSegments && buf.Len()+segSize <= buf.Cap() {
 				continue
 			}
 
@@ -2239,20 +2274,21 @@ func (s *connection) sendProbePacket(sendMode ackhandler.SendMode, now time.Time
 }
 
 type lazyPacketPacker interface {
-	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, error)
+	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, bool, error)
 }
 
 // appendOneShortHeaderPacketLazy appends a new packet to buf, acquiring a new
 // packet buffer lazily only when buf is nil and there is data to pack.
-func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large bool, maxSize protocol.ByteCount, ecn protocol.ECN, now time.Time) (*packetBuffer, protocol.ByteCount, error) {
+func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large bool, maxSize protocol.ByteCount, ecn protocol.ECN, now time.Time) (*packetBuffer, protocol.ByteCount, bool, error) {
 	var p shortHeaderPacket
+	var moreToSend bool
 	var err error
 	var startLen protocol.ByteCount
 	if buf != nil {
 		startLen = buf.Len()
 	}
 	if lp, ok := s.packer.(lazyPacketPacker); ok {
-		p, buf, err = lp.appendPacketLazy(buf, large, maxSize, now, s.version)
+		p, buf, moreToSend, err = lp.appendPacketLazy(buf, large, maxSize, now, s.version)
 	} else {
 		if buf == nil {
 			if large {
@@ -2262,14 +2298,15 @@ func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large boo
 			}
 		}
 		p, err = s.packer.AppendPacket(buf, maxSize, now, s.version)
+		moreToSend = true
 	}
 	if err != nil {
-		return buf, 0, err
+		return buf, 0, false, err
 	}
 	size := buf.Len() - startLen
 	s.logShortHeaderPacket(p.DestConnID, p.Ack, p.Frames, p.StreamFrames, p.PacketNumber, p.PacketNumberLen, p.KeyPhase, ecn, size, false)
 	s.registerPackedShortHeaderPacket(p, ecn, now)
-	return buf, size, nil
+	return buf, size, moreToSend, nil
 }
 
 func (s *connection) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, now time.Time) {

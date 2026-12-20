@@ -190,3 +190,23 @@ func TestTimerStopping(t *testing.T) {
 	case <-time.After(2 * testDuration):
 	}
 }
+
+func TestTimerResetWithNow(t *testing.T) {
+	timer := NewTimer()
+	defer timer.Stop()
+
+	now := time.Now()
+	deadline := now.Add(testDuration)
+	timer.ResetWithNow(deadline, now)
+	require.Equal(t, deadline, timer.Deadline())
+
+	select {
+	case <-timer.Chan():
+	case <-time.After(2 * testDuration):
+		t.Fatal("timer should have fired")
+	}
+
+	timer.SetRead()
+	timer.ResetWithNow(time.Time{}, time.Now())
+	require.True(t, timer.Deadline().IsZero())
+}

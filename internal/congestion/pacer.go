@@ -35,55 +35,63 @@ func newPacer(getBandwidth func() Bandwidth) *pacer {
 }
 
 func (p *pacer) SentPacket(sendTime time.Time, size protocol.ByteCount) {
-	budget := p.Budget(sendTime)
+	var budget protocol.ByteCount
+	if !p.lastSentTime.IsZero() && sendTime.Equal(p.lastSentTime) {
+		budget = p.budgetAtLastSent
+	} else {
+		budget = p.Budget(sendTime)
+		p.lastSentTime = sendTime
+	}
 	if size >= budget {
 		p.budgetAtLastSent = 0
 	} else {
 		p.budgetAtLastSent = budget - size
 	}
-	p.lastSentTime = sendTime
 }
 
 func (p *pacer) Budget(now time.Time) protocol.ByteCount {
 	if p.lastSentTime.IsZero() {
-		return p.maxBurstSize()
+		return p.maxBurstSizeWithBW(p.adjustedBandwidth())
 	}
 	delta := now.Sub(p.lastSentTime)
-	var added protocol.ByteCount
-	if delta > 0 {
-		added = p.timeScaledBandwidth(uint64(delta.Nanoseconds()))
+	if delta <= 0 {
+		if p.budgetAtLastSent <= maxBurstSizePackets*p.maxDatagramSize {
+			return p.budgetAtLastSent
+		}
+		return min(p.maxBurstSizeWithBW(p.adjustedBandwidth()), p.budgetAtLastSent)
 	}
+	bw := p.adjustedBandwidth()
+	added := p.timeScaledBandwidthWithBW(bw, uint64(delta.Nanoseconds()))
 	budget := p.budgetAtLastSent + added
 	if added > 0 && budget < p.budgetAtLastSent {
 		budget = protocol.MaxByteCount
 	}
-	return min(p.maxBurstSize(), budget)
+	return min(p.maxBurstSizeWithBW(bw), budget)
 }
 
 func (p *pacer) maxBurstSize() protocol.ByteCount {
+	return p.maxBurstSizeWithBW(p.adjustedBandwidth())
+}
+
+func (p *pacer) maxBurstSizeWithBW(bw uint64) protocol.ByteCount {
 	return max(
-		p.timeScaledBandwidth(uint64((protocol.MinPacingDelay + protocol.TimerGranularity).Nanoseconds())),
+		p.timeScaledBandwidthWithBW(bw, uint64((protocol.MinPacingDelay+protocol.TimerGranularity).Nanoseconds())),
 		maxBurstSizePackets*p.maxDatagramSize,
 	)
 }
 
-// timeScaledBandwidth calculates the number of bytes that may be sent within
-// a given time interval (ns nanoseconds), based on the current bandwidth estimate.
+// timeScaledBandwidthWithBW calculates the number of bytes that may be sent within
+// a given time interval (ns nanoseconds), based on the adjusted bandwidth estimate bw.
 // It caps the scaled value to the maximum allowed burst and handles overflows.
-func (p *pacer) timeScaledBandwidth(ns uint64) protocol.ByteCount {
-	bw := p.adjustedBandwidth()
+func (p *pacer) timeScaledBandwidthWithBW(bw, ns uint64) protocol.ByteCount {
 	if bw == 0 {
 		return 0
 	}
 	const nsPerSecond = 1e9
-	maxBurst := maxBurstSizePackets * p.maxDatagramSize
-	var scaled protocol.ByteCount
 	if ns > math.MaxUint64/bw {
-		scaled = maxBurst
-	} else {
-		scaled = protocol.ByteCount(bw * ns / nsPerSecond)
+		return maxBurstSizePackets * p.maxDatagramSize
 	}
-	return scaled
+	return protocol.ByteCount(bw * ns / nsPerSecond)
 }
 
 // TimeUntilSend returns when the next packet should be sent.

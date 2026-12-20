@@ -518,34 +518,49 @@ func (p *packetPacker) AppendPacket(buf *packetBuffer, maxSize protocol.ByteCoun
 
 // appendPacketLazy composes the next 1-RTT packet and acquires a packetBuffer
 // (large or normal) only if buf is nil and there is actually a payload to pack.
+// It also reports whether more 1-RTT data is queued (moreToSend), allowing
+// sendPacketsWithGSO / sendPacketsWithoutGSO to flush immediately without a
+// redundant second pack pass and avoid checking out a 20 KiB GSO buffer for
+// single-packet / ACK-only sends.
 func (p *packetPacker) appendPacketLazy(
 	buf *packetBuffer,
 	large bool,
 	maxPacketSize protocol.ByteCount,
 	now time.Time,
 	v protocol.Version,
-) (shortHeaderPacket, *packetBuffer, error) {
+) (shortHeaderPacket, *packetBuffer, bool /* moreToSend */, error) {
 	sealer, err := p.cryptoSetup.Get1RTTSealer()
 	if err != nil {
-		return shortHeaderPacket{}, buf, err
+		return shortHeaderPacket{}, buf, false, err
 	}
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, now, v)
 	if pl.length == 0 {
-		return shortHeaderPacket{}, buf, errNothingToPack
+		return shortHeaderPacket{}, buf, false, errNothingToPack
 	}
+	hasMoreDatagrams := p.datagramQueue != nil && p.datagramQueue.HasData()
+	hasMore := p.framer.HasData() || p.retransmissionQueue.HasAppData() || hasMoreDatagrams
 	if buf == nil {
-		if large {
-			buf = getLargePacketBuffer()
+		if large && hasMore {
+			var paddingLen protocol.ByteCount
+			if pl.length < 4-protocol.ByteCount(pnLen) {
+				paddingLen = 4 - protocol.ByteCount(pnLen) - pl.length
+			}
+			pktSize := hdrLen + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
+			if pktSize == maxPacketSize || (pl.datagram != nil && hasMoreDatagrams) {
+				buf = getLargePacketBuffer()
+			} else {
+				buf = getPacketBuffer()
+			}
 		} else {
 			buf = getPacketBuffer()
 		}
 	}
 	kp := sealer.KeyPhase()
 	pkt, err := p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
-	return pkt, buf, err
+	return pkt, buf, hasMore, err
 }
 
 func (p *packetPacker) appendPacket(

@@ -225,13 +225,12 @@ func (q *fastQueue) drain(fn func(frameEntry)) {
 	q.end = 0
 }
 
-// drainTo drains all entries into the chunk list, returning the new head.
-func (q *fastQueue) drainTo(head *frameChunk) *frameChunk {
+// drainTo drains all entries into a fresh chunk list, returning its head and tail.
+func (q *fastQueue) drainTo() (head, tail *frameChunk) {
 	if q.len == 0 {
-		return head
+		return nil, nil
 	}
 	mask := cap(q.buf) - 1
-	var tail *frameChunk
 	for q.len > 0 {
 		e := q.buf[q.write]
 		q.buf[q.write] = frameEntry{} // drop stale frame/Data reference
@@ -255,7 +254,7 @@ func (q *fastQueue) drainTo(head *frameChunk) *frameChunk {
 	}
 	q.write = 0
 	q.end = 0
-	return head
+	return head, tail
 }
 
 // frameSorter2 is a frame sorter that uses a doubly-linked list of frameChunks
@@ -264,6 +263,7 @@ func (q *fastQueue) drainTo(head *frameChunk) *frameChunk {
 // No small-frame merging is performed; each entry stays independent.
 type frameSorter2 struct {
 	head     *frameChunk
+	tail     *frameChunk
 	readPos  protocol.ByteCount
 	gapCount int // number of gaps in [readPos, MaxByteCount)
 
@@ -316,7 +316,40 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 				s.queue.push(data, start, frame)
 				return nil
 			}
-			s.head = s.queue.drainTo(s.head)
+			s.head, s.tail = s.queue.drainTo()
+		}
+	}
+
+	// ── Fast path: O(1) append at or beyond the tail of the chunk list ──
+	if s.tail != nil {
+		prevEnd := s.tail.last().offsetEnd()
+		if start >= prevEnd {
+			delta := -1
+			if start > prevEnd {
+				delta++
+			}
+			if end < protocol.MaxByteCount {
+				delta++
+			}
+			if s.gapCount+delta > protocol.MaxStreamFrameSorterGaps {
+				if frame != nil {
+					frame.PutBack()
+				}
+				return errors.New("too many gaps in received data")
+			}
+			entry := frameEntry{offset: start, Data: data, frame: frame}
+			if s.tail.len < frameChunkSize {
+				s.tail.insert(s.tail.len, entry)
+			} else {
+				newC := allocChunk()
+				*newC.first() = entry
+				newC.len = 1
+				s.tail.next = newC
+				newC.prev = s.tail
+				s.tail = newC
+			}
+			s.gapCount += delta
+			return nil
 		}
 	}
 
@@ -484,14 +517,11 @@ insert:
 			s.adjustGapInsert(start, newEnd, start, nextStart)
 		}
 	} else {
-		// Insert at end of list.
+		// Insert at end of list in O(1) via s.tail.
 		prevEnd := s.readPos
-		var last *frameChunk
-		for cur := s.head; cur != nil; cur = cur.next {
-			if cur.len > 0 {
-				prevEnd = cur.last().offsetEnd()
-			}
-			last = cur
+		last := s.tail
+		if last != nil {
+			prevEnd = last.last().offsetEnd()
 		}
 		if last != nil && last.len < frameChunkSize {
 			s.insertIntoChunk(last, last.len, entry)
@@ -505,6 +535,7 @@ insert:
 			} else {
 				s.head = newC
 			}
+			s.tail = newC
 		}
 		s.adjustGapInsert(start, newEnd, prevEnd, protocol.MaxByteCount)
 	}
@@ -598,6 +629,8 @@ func (s *frameSorter2) unlinkChunk(c *frameChunk) {
 	}
 	if c.next != nil {
 		c.next.prev = c.prev
+	} else {
+		s.tail = c.prev
 	}
 	c.next = nil
 	c.prev = nil
@@ -660,6 +693,8 @@ func (s *frameSorter2) splitChunk(c *frameChunk) {
 	c.next = newC
 	if newC.next != nil {
 		newC.next.prev = newC
+	} else {
+		s.tail = newC
 	}
 }
 
@@ -683,6 +718,8 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 		s.head = s.head.next
 		if s.head != nil {
 			s.head.prev = nil
+		} else {
+			s.tail = nil
 		}
 		// Clear pointer and return empty chunk to pool.
 		old.next = nil
@@ -714,6 +751,7 @@ func (s *frameSorter2) Release() {
 		c = next
 	}
 	s.head = nil
+	s.tail = nil
 	s.gapCount = 1
 }
 

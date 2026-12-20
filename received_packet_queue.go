@@ -90,6 +90,33 @@ func (q *receivedPacketQueue) Pop() (receivedPacket, bool) {
 	return p, true
 }
 
+// PopBatch pops up to len(dst) packets into dst in a single lock acquisition
+// and returns the number of packets popped.
+func (q *receivedPacketQueue) PopBatch(dst []receivedPacket) int {
+	if len(dst) == 0 {
+		return 0
+	}
+	q.mu.Lock()
+	n := min(q.count, len(dst))
+	if n == 0 {
+		q.mu.Unlock()
+		return 0
+	}
+	mask := len(q.buf) - 1
+	first := min(n, len(q.buf)-q.head)
+	copy(dst[:first], q.buf[q.head:q.head+first])
+	clear(q.buf[q.head : q.head+first])
+	if rem := n - first; rem > 0 {
+		copy(dst[first:n], q.buf[:rem])
+		clear(q.buf[:rem])
+	}
+	q.head = (q.head + n) & mask
+	q.count -= n
+	q.lenAtom.Store(int32(q.count))
+	q.mu.Unlock()
+	return n
+}
+
 func (q *receivedPacketQueue) Drain(release func(receivedPacket)) {
 	q.mu.Lock()
 	for q.count > 0 {
