@@ -95,12 +95,14 @@ type oobConn struct {
 	OOBCapablePacketConn
 	rawConn syscall.RawConn
 
-	readPos  uint8
-	msgCount int
-	buffers  [batchSize]*packetBuffer
-	read     oobReadState
+	readPos   uint8
+	msgCount  int
+	batchTime time.Time
+	buffers   [batchSize]*packetBuffer
+	read      oobReadState
 
-	cap connCapabilities
+	isSendThrough bool
+	cap           connCapabilities
 }
 
 var _ rawConn = &oobConn{}
@@ -152,10 +154,12 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 		}
 	}
 
+	_, isSendThrough := c.(oobSendThroughConn)
 	oobConn := &oobConn{
 		OOBCapablePacketConn: c,
 		rawConn:              rawConn,
 		read:                 newOOBReadState(c),
+		isSendThrough:        isSendThrough,
 		cap: connCapabilities{
 			DF:  supportsDF,
 			GSO: isGSOEnabled(rawConn),
@@ -177,6 +181,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 			c.msgCount = 0
 			return receivedPacket{}, err
 		}
+		c.batchTime = time.Now()
 		c.msgCount = n
 		c.readPos = 0
 	}
@@ -189,7 +194,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 
 	p := receivedPacket{
 		remoteAddr: addr,
-		rcvTime:    time.Now(),
+		rcvTime:    c.batchTime,
 		data:       payload,
 		buffer:     buffer,
 	}
@@ -263,6 +268,7 @@ func (c *oobConn) releaseBuffers() {
 type sendmsgOp struct {
 	p     []byte
 	oob   []byte
+	sa    []byte
 	saBuf [28]byte
 	salen int
 
@@ -273,7 +279,7 @@ type sendmsgOp struct {
 }
 
 func (o *sendmsgOp) run(fd uintptr) bool {
-	o.n, o.err = sendmsgRaw(int(fd), o.p, o.oob, o.saBuf[:o.salen])
+	o.n, o.err = sendmsgRaw(int(fd), o.p, o.oob, o.sa)
 	if o.err == syscall.EAGAIN || o.err == syscall.EWOULDBLOCK {
 		return false
 	}
@@ -292,6 +298,80 @@ var sendmsgOpPool = sync.Pool{
 		o.fn = o.run
 		return o
 	},
+}
+
+func preMarshalSockaddr(udpAddr *net.UDPAddr) (saBuf [28]byte, salen int, isIPv4 bool) {
+	isIPv4 = udpAddr.IP.To4() != nil
+	n, err := marshalSockaddr(saBuf[:], udpAddr, isIPv4)
+	if err == nil {
+		salen = n
+	}
+	return saBuf, salen, isIPv4
+}
+
+// writePacketRaw is the fast TX path used by sconn when the peer sockaddr has
+// already been pre-marshaled in SetRemoteAddr and the caller owns an exclusive
+// sendmsgOp (avoiding per-packet sendmsgOpPool, marshalSockaddr, and IP.To4()).
+func (c *oobConn) writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, op *sendmsgOp) (int, error) {
+	if rem.udpAddr == nil {
+		return 0, errors.New("quic: oobConn.WritePacket: address is not a *net.UDPAddr")
+	}
+
+	oob := packetInfoOOB
+	if gsoSize > 0 {
+		if !c.cap.GSO {
+			panic("GSO disabled")
+		}
+		if len(b) > int(gsoSize) {
+			oob = appendUDPSegmentSizeMsg(oob, gsoSize)
+		}
+	}
+
+	if ecn != protocol.ECNUnsupported {
+		if !c.cap.ECN {
+			panic("tried to send an ECN-marked packet although ECN is disabled")
+		}
+		if rem.isIPv4 {
+			oob = appendIPv4ECNMsg(oob, ecn)
+		} else {
+			oob = appendIPv6ECNMsg(oob, ecn)
+		}
+	}
+
+	if c.isSendThrough {
+		n, _, err := c.OOBCapablePacketConn.WriteMsgUDP(b, oob, rem.udpAddr)
+		return n, err
+	}
+
+	if rem.salen == 0 {
+		var err error
+		if op.salen, err = marshalSockaddr(op.saBuf[:], rem.udpAddr, rem.isIPv4); err != nil {
+			return 0, err
+		}
+		op.sa = op.saBuf[:op.salen]
+	} else {
+		op.sa = rem.saBuf[:rem.salen]
+	}
+	op.p = b
+	op.oob = oob
+	if op.fn == nil {
+		op.fn = op.run
+	}
+	if err := c.rawConn.Write(op.fn); err != nil {
+		op.p = nil
+		op.oob = nil
+		op.sa = nil
+		op.n = 0
+		op.err = nil
+		return 0, err
+	}
+	n, serr := op.n, op.err
+	op.p = nil
+	op.oob = nil
+	op.sa = nil
+	op.n = 0
+	op.err = nil
+	return n, serr
 }
 
 // WritePacket writes a new packet.
@@ -329,7 +409,7 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 		}
 	}
 
-	if _, ok := c.OOBCapablePacketConn.(oobSendThroughConn); ok {
+	if c.isSendThrough {
 		// The conn transforms datagrams (obfuscation): it owns the send. n
 		// counts the plaintext bytes, matching what the raw path returns.
 		n, _, err := c.OOBCapablePacketConn.WriteMsgUDP(b, oob, udpAddr)
@@ -350,9 +430,11 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 		sendmsgOpPool.Put(op)
 		return 0, err
 	}
+	op.sa = op.saBuf[:op.salen]
 	if err = c.rawConn.Write(op.fn); err != nil {
 		op.p = nil
 		op.oob = nil
+		op.sa = nil
 		op.n = 0
 		op.err = nil
 		sendmsgOpPool.Put(op)
@@ -361,6 +443,7 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	n, serr := op.n, op.err
 	op.p = nil
 	op.oob = nil
+	op.sa = nil
 	op.n = 0
 	op.err = nil
 	sendmsgOpPool.Put(op)

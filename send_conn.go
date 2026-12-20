@@ -21,14 +21,29 @@ type sendConn interface {
 	capabilities() connCapabilities
 }
 
+// resolvedRemote holds an owned copy of the peer address together with its
+// pre-marshaled raw sockaddr so the TX hot path skips marshalSockaddr and
+// IP.To4() on every packet. Instances are immutable once published.
+type resolvedRemote struct {
+	addr    net.Addr
+	udpAddr *net.UDPAddr
+	key     netip.AddrPort
+	hasKey  bool
+	saBuf   [28]byte
+	salen   int
+	isIPv4  bool
+}
+
+type rawSockaddrWriter interface {
+	writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, op *sendmsgOp) (int, error)
+}
+
 type sconn struct {
 	rawConn
+	rawWriter rawSockaddrWriter
 
-	localAddr  net.Addr
-	remoteAddr atomic.Value
-	// remoteKey is the netip.AddrPort of remoteAddr, used to skip re-copying
-	// an unchanged peer address. netip.AddrPort{} means "not comparable".
-	remoteKey atomic.Value
+	localAddr net.Addr
+	remote    atomic.Pointer[resolvedRemote]
 
 	logger utils.Logger
 
@@ -46,6 +61,8 @@ type sconn struct {
 	// Only accessed from the sendQueue goroutine: every packet write goes
 	// through sendQueue.Run, so no synchronization is required.
 	wroteFirstPacket bool
+	// Exclusive sendmsgOp owned by the single sendQueue.Run goroutine.
+	sendOp sendmsgOp
 }
 
 var _ sendConn = &sconn{}
@@ -64,10 +81,11 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
 	l := len(oob)
 	oob = append(oob, make([]byte, 64)...)[:l]
+	rw, _ := c.(rawSockaddrWriter)
 	sc := &sconn{
 		rawConn:       c,
+		rawWriter:     rw,
 		localAddr:     localAddr,
-		remoteAddr:    atomic.Value{},
 		packetInfoOOB: oob,
 		logger:        logger,
 	}
@@ -76,17 +94,17 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 }
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
-	remoteAddr := c.remoteAddr.Load().(net.Addr)
+	rem := c.remote.Load()
 	// Route through the lowercase wrapper: it catches the spurious EPERM
 	// sometimes returned by the very first sendmsg call on Linux
 	// (golang/go#63322) and retries once. Calling WritePacket directly
 	// turned that workaround into dead code.
-	err := c.writePacket(p, remoteAddr, c.packetInfoOOB, gsoSize, ecn)
+	err := c.writePacket(p, rem, c.packetInfoOOB, gsoSize, ecn)
 	if err != nil && gsoSize > 0 && isGSOError(err) {
 		// disable GSO for future calls
 		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
-			c.logger.Debugf("GSO failed when sending to %s", remoteAddr)
+			c.logger.Debugf("GSO failed when sending to %s", rem.addr)
 		}
 		// send out the packets one by one
 		for len(p) > 0 {
@@ -94,7 +112,7 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 			if l > int(gsoSize) {
 				l = int(gsoSize)
 			}
-			if _, err := c.WritePacket(p[:l], remoteAddr, c.packetInfoOOB, 0, ecn); err != nil {
+			if _, err := c.writeOne(p[:l], rem, c.packetInfoOOB, 0, ecn); err != nil {
 				return err
 			}
 			p = p[l:]
@@ -104,10 +122,17 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	return err
 }
 
-func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
-	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
+func (c *sconn) writeOne(p []byte, rem *resolvedRemote, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
+	if c.rawWriter != nil {
+		return c.rawWriter.writePacketRaw(p, rem, oob, gsoSize, ecn, &c.sendOp)
+	}
+	return c.WritePacket(p, rem.addr, oob, gsoSize, ecn)
+}
+
+func (c *sconn) writePacket(p []byte, rem *resolvedRemote, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
+	_, err := c.writeOne(p, rem, oob, gsoSize, ecn)
 	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
-		_, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
+		_, err = c.writeOne(p, rem, oob, gsoSize, ecn)
 	}
 	c.wroteFirstPacket = true
 	return err
@@ -122,8 +147,8 @@ func (c *sconn) capabilities() connCapabilities {
 }
 
 func (c *sconn) RemoteAddr() net.Addr {
-	if v := c.remoteAddr.Load(); v != nil {
-		return v.(net.Addr)
+	if rem := c.remote.Load(); rem != nil {
+		return rem.addr
 	}
 	// A send conn created without a remote (e.g. Transport.Dial logs it before
 	// the first packet set the peer) has none.
@@ -133,12 +158,13 @@ func (c *sconn) LocalAddr() net.Addr { return c.localAddr }
 
 // SetRemoteAddr publishes addr as the connection's remote address.
 //
-// The address is copied on the way in: the receive path hands out pooled
-// *net.UDPAddr values whose backing array later packets reuse, while every
-// reader of RemoteAddr() (the send path marshalling the destination sockaddr,
-// the address token generator at handshake completion, http3's request remote
-// address) outlives that packet's buffer release. Reading the pooled value
-// through this field was a data race and could send to a rewritten address.
+// The address is copied on the way in: the receive path hands out packetBuffer
+// embedded *net.UDPAddr values whose backing array later packets reuse, while
+// every reader of RemoteAddr() (the send path marshalling the destination
+// sockaddr, the address token generator at handshake completion, http3's
+// request remote address) outlives that packet's buffer release. Reading the
+// pooled value through this field was a data race and could send to a
+// rewritten address.
 //
 // The copy is skipped while the peer address is unchanged, so the steady state
 // (one peer per connection) stays allocation-free.
@@ -148,14 +174,21 @@ func (c *sconn) SetRemoteAddr(addr net.Addr) {
 	}
 	key, comparable := addrPortKey(addr)
 	if comparable {
-		if prev, ok := c.remoteKey.Load().(netip.AddrPort); ok && prev == key {
+		if prev := c.remote.Load(); prev != nil && prev.hasKey && prev.key == key {
 			return
 		}
-		c.remoteKey.Store(key)
-	} else {
-		c.remoteKey.Store(netip.AddrPort{})
 	}
-	c.remoteAddr.Store(ownedNetAddr(addr))
+	owned := ownedNetAddr(addr)
+	rem := &resolvedRemote{
+		addr:   owned,
+		key:    key,
+		hasKey: comparable,
+	}
+	if udpAddr, ok := owned.(*net.UDPAddr); ok && udpAddr != nil {
+		rem.udpAddr = udpAddr
+		rem.saBuf, rem.salen, rem.isIPv4 = preMarshalSockaddr(udpAddr)
+	}
+	c.remote.Store(rem)
 }
 
 // addrPortKey extracts a comparable key from a net.Addr. Addresses with a zone

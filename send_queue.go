@@ -1,6 +1,10 @@
 package quic
 
-import "github.com/daeuniverse/quic-go/internal/protocol"
+import (
+	"sync/atomic"
+
+	"github.com/daeuniverse/quic-go/internal/protocol"
+)
 
 type sender interface {
 	Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN)
@@ -18,8 +22,9 @@ type queueEntry struct {
 
 type sendQueue struct {
 	queue       chan queueEntry
-	closeCalled chan struct{} // runStopped when Close() is called
-	runStopped  chan struct{} // runStopped when the run loop returns
+	closeCalled chan struct{} // closed when Close() is called
+	runStopped  chan struct{} // closed when the run loop returns
+	stopped     atomic.Bool   // fast-path mirror of runStopped to avoid per-packet selects
 	available   chan struct{}
 	conn        sendConn
 }
@@ -42,11 +47,9 @@ func newSendQueue(conn sendConn) sender {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
-	select {
-	case <-h.runStopped:
+	if h.stopped.Load() {
 		p.Release()
 		return
-	default:
 	}
 	select {
 	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
@@ -58,8 +61,7 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 			}
 		}
 		// If Run exited concurrently while we queued p, drain so p is not stranded.
-		select {
-		case <-h.runStopped:
+		if h.stopped.Load() {
 			for {
 				select {
 				case queued := <-h.queue:
@@ -68,11 +70,12 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 					return
 				}
 			}
-		default:
 		}
-	case <-h.runStopped:
-		p.Release()
 	default:
+		if h.stopped.Load() {
+			p.Release()
+			return
+		}
 		panic("sendQueue.Send would have blocked")
 	}
 }
@@ -86,7 +89,10 @@ func (h *sendQueue) Available() <-chan struct{} {
 }
 
 func (h *sendQueue) Run() error {
-	defer close(h.runStopped)
+	defer func() {
+		h.stopped.Store(true)
+		close(h.runStopped)
+	}()
 	var shouldClose bool
 	for {
 		if shouldClose && len(h.queue) == 0 {
@@ -104,6 +110,9 @@ func (h *sendQueue) Run() error {
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
 				if !isSendMsgSizeErr(err) {
+					// Mark stopped BEFORE draining so any concurrent Send either
+					// sees stopped=true (and drains) or enqueues before our drain.
+					h.stopped.Store(true)
 					// Unrecoverable write error: release this buffer and the
 					// remaining queued buffers before stopping, otherwise they
 					// would be leaked (never sent and never released).

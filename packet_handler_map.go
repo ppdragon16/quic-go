@@ -41,7 +41,7 @@ type closePacket struct {
 }
 
 type packetHandlerMap struct {
-	mutex       sync.Mutex
+	mutex       sync.RWMutex
 	handlers    map[protocol.ConnectionID]packetHandler
 	resetTokens map[protocol.StatelessResetToken] /* stateless reset token */ packetHandler
 
@@ -74,6 +74,7 @@ func newPacketHandlerMap(enqueueClosePacket func(closePacket), logger utils.Logg
 
 func (h *packetHandlerMap) logUsage() {
 	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 	var printedZero bool
 	for {
 		select {
@@ -82,10 +83,10 @@ func (h *packetHandlerMap) logUsage() {
 		case <-ticker.C:
 		}
 
-		h.mutex.Lock()
+		h.mutex.RLock()
 		numHandlers := len(h.handlers)
 		numTokens := len(h.resetTokens)
-		h.mutex.Unlock()
+		h.mutex.RUnlock()
 		// If the number tracked handlers and tokens is zero, only print it a single time.
 		hasZero := numHandlers == 0 && numTokens == 0
 		if !hasZero || (hasZero && !printedZero) {
@@ -99,10 +100,9 @@ func (h *packetHandlerMap) logUsage() {
 }
 
 func (h *packetHandlerMap) Get(id protocol.ConnectionID) (packetHandler, bool) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
+	h.mutex.RLock()
 	handler, ok := h.handlers[id]
+	h.mutex.RUnlock()
 	return handler, ok
 }
 
@@ -197,10 +197,9 @@ func (h *packetHandlerMap) RemoveResetToken(token protocol.StatelessResetToken) 
 }
 
 func (h *packetHandlerMap) GetByResetToken(token protocol.StatelessResetToken) (packetHandler, bool) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
+	h.mutex.RLock()
 	handler, ok := h.resetTokens[token]
+	h.mutex.RUnlock()
 	return handler, ok
 }
 

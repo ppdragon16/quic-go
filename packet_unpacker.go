@@ -165,8 +165,8 @@ func (u *packetUnpacker) unpackShortHeader(hd headerDecryptor, data []byte) (int
 	if len(data) < hdrLen+4+16 {
 		return 0, 0, 0, 0, fmt.Errorf("packet too small, expected at least 20 bytes after the header, got %d", len(data)-hdrLen)
 	}
-	origPNBytes := make([]byte, 4)
-	copy(origPNBytes, data[hdrLen:hdrLen+4])
+	var origPNBytes [4]byte
+	copy(origPNBytes[:], data[hdrLen:hdrLen+4])
 	// 2. decrypt the header, assuming a 4 byte packet number
 	hd.DecryptHeader(
 		data[hdrLen+4:hdrLen+4+16],
@@ -202,8 +202,8 @@ func unpackLongHeader(hd headerDecryptor, hdr *wire.Header, data []byte) (*wire.
 	}
 	// The packet number can be up to 4 bytes long, but we won't know the length until we decrypt it.
 	// 1. save a copy of the 4 bytes
-	origPNBytes := make([]byte, 4)
-	copy(origPNBytes, data[hdrLen:hdrLen+4])
+	var origPNBytes [4]byte
+	copy(origPNBytes[:], data[hdrLen:hdrLen+4])
 	// 2. decrypt the header, assuming a 4 byte packet number
 	hd.DecryptHeader(
 		data[hdrLen+4:hdrLen+4+16],

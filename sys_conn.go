@@ -90,9 +90,8 @@ func (c *basicConn) ReadPacket() (receivedPacket, error) {
 		return receivedPacket{}, err
 	}
 	if addrPort.IsValid() {
-		buffer.addr = getPooledAddr(addrPort)
 		return receivedPacket{
-			remoteAddr: buffer.addr,
+			remoteAddr: buffer.setRemoteAddrFromPort(addrPort),
 			rcvTime:    time.Now(),
 			data:       buffer.Data[:n],
 			buffer:     buffer,
@@ -100,15 +99,10 @@ func (c *basicConn) ReadPacket() (receivedPacket, error) {
 	}
 
 	// Fallback: use net.PacketConn.ReadFrom.
-	// The *net.UDPAddr is allocated by the stdlib, but we store it in buffer.addr
-	// so it gets recycled via the addr pool when the buffer is released.
 	n, addr, err := c.PacketConn.ReadFrom(buffer.Data)
 	if err != nil {
 		buffer.Release()
 		return receivedPacket{}, err
-	}
-	if udpAddr, ok := addr.(*net.UDPAddr); ok {
-		buffer.addr = udpAddr
 	}
 	return receivedPacket{
 		remoteAddr: addr,

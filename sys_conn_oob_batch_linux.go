@@ -5,7 +5,6 @@ package quic
 import (
 	"encoding/binary"
 	"net"
-	"net/netip"
 	"syscall"
 	"unsafe"
 
@@ -41,13 +40,15 @@ func recvmmsg(fd int, hs []mmsghdr, flags int) (int, error) {
 
 // linuxOOBRead is the recvmmsg-based batched reader. Unlike the x/net
 // ReadBatch path, it never allocates a *net.UDPAddr per datagram: the raw
-// sockaddr bytes are parsed straight into a pooled address (see
-// sockaddrToPooledAddr).
+// sockaddr bytes are parsed straight into the owning packetBuffer's inline
+// udpAddr/ipBuf (see parseSockaddrInto).
 type linuxOOBRead struct {
 	hs        [batchSize]mmsghdr
 	iovs      [batchSize]unix.Iovec
 	sockaddrs [batchSize][sockaddrBufSize]byte
 	oob       [batchSize][oobBufferSize]byte
+
+	initialized bool
 
 	// recvN/recvErr hold the result of the last recvmmsg syscall, and recvFn
 	// is the pre-bound callback passed to RawConn.Read, so no closure (and no
@@ -78,42 +79,58 @@ func newOOBReadState(c OOBCapablePacketConn) oobReadState {
 }
 
 func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
-	// Acquire fresh packet buffers for the slots consumed since the last
-	// batch. The remaining slots still hold pristine buffers and are reused.
-	for i := 0; i < refill; i++ {
-		if c.buffers[i] == nil {
-			buffer := getPacketBuffer()
+	if !r.initialized {
+		for i := 0; i < batchSize; i++ {
+			buffer := c.buffers[i]
+			if buffer == nil {
+				buffer = getPacketBuffer()
+				c.buffers[i] = buffer
+			}
 			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-			c.buffers[i] = buffer
+			hdr := &r.hs[i].Hdr
+			hdr.Name = &r.sockaddrs[i][0]
+			hdr.Namelen = sockaddrBufSize
+			hdr.Iov = &r.iovs[i]
+			hdr.SetIovlen(1)
+			r.iovs[i].Base = &buffer.Data[0]
+			r.iovs[i].SetLen(protocol.MaxPacketBufferSize)
+			hdr.Control = &r.oob[i][0]
+			hdr.SetControllen(len(r.oob[i]))
+			hdr.Flags = 0
+			r.hs[i].Len = 0
 		}
-	}
-	for i := 0; i < batchSize; i++ {
-		buffer := c.buffers[i]
-		if buffer == nil { // first batch: lazily acquire
-			buffer = getPacketBuffer()
+		r.initialized = true
+	} else {
+		// Only slots 0..refill-1 were filled by the previous recvmmsg and
+		// consumed by ReadPacket; remaining slots still hold pristine buffers
+		// and intact mmsghdr metadata.
+		for i := 0; i < refill; i++ {
+			buffer := c.buffers[i]
+			if buffer == nil {
+				buffer = getPacketBuffer()
+				c.buffers[i] = buffer
+			}
 			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-			c.buffers[i] = buffer
+			hdr := &r.hs[i].Hdr
+			hdr.Namelen = sockaddrBufSize
+			r.iovs[i].Base = &buffer.Data[0]
+			hdr.SetControllen(len(r.oob[i]))
+			hdr.Flags = 0
+			r.hs[i].Len = 0
 		}
-		buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-		sa := &r.sockaddrs[i]
-		hdr := &r.hs[i].Hdr
-		hdr.Name = (*byte)(unsafe.Pointer(sa))
-		hdr.Namelen = sockaddrBufSize
-		hdr.Iov = &r.iovs[i]
-		hdr.SetIovlen(1)
-		r.iovs[i].Base = &buffer.Data[0]
-		r.iovs[i].SetLen(len(buffer.Data))
-		hdr.Control = &r.oob[i][0]
-		hdr.SetControllen(len(r.oob[i]))
-		hdr.Flags = 0
-		r.hs[i].Len = 0
 	}
 
 	err := c.rawConn.Read(r.recvFn)
 	if err != nil {
+		if r.recvN > 0 {
+			r.initialized = false
+		}
 		return r.recvN, err
 	}
 	if r.recvErr != nil {
+		if r.recvN > 0 {
+			r.initialized = false
+		}
 		return r.recvN, r.recvErr
 	}
 	return r.recvN, nil
@@ -124,40 +141,45 @@ func (r *linuxOOBRead) datagram(c *oobConn, i int) (payload, oob []byte, addr *n
 	buffer := c.buffers[i]
 	payload = buffer.Data[:r.hs[i].Len]
 	oob = r.oob[i][:hdr.Controllen]
-	addr = sockaddrToPooledAddr(r.sockaddrs[i][:hdr.Namelen])
-	buffer.addr = addr
+	addr = parseSockaddrInto(buffer, r.sockaddrs[i][:hdr.Namelen])
 	return
 }
 
-// sockaddrToPooledAddr parses a raw sockaddr (as returned by recvmmsg) into a
-// pooled *net.UDPAddr, avoiding the per-datagram allocation that
-// x/net's parseInetAddr performs. The address is recycled via addrPool when
-// the owning packetBuffer is released.
-func sockaddrToPooledAddr(sa []byte) *net.UDPAddr {
+// parseSockaddrInto parses a raw sockaddr (as returned by recvmmsg) directly
+// into buf's embedded udpAddr/ipBuf without any allocation or pool lookup.
+func parseSockaddrInto(buf *packetBuffer, sa []byte) *net.UDPAddr {
 	if len(sa) < 2 {
-		return getPooledAddr(netip.AddrPort{})
+		buf.udpAddr = net.UDPAddr{IP: buf.ipBuf[:0]}
+		return &buf.udpAddr
 	}
-	family := binary.NativeEndian.Uint16(sa[:2])
-	switch family {
+	switch binary.NativeEndian.Uint16(sa[:2]) {
 	case syscall.AF_INET:
 		if len(sa) < 8 {
-			return getPooledAddr(netip.AddrPort{})
+			buf.udpAddr = net.UDPAddr{IP: buf.ipBuf[:0]}
+			return &buf.udpAddr
 		}
-		ip := netip.AddrFrom4(*(*[4]byte)(sa[4:8]))
-		return getPooledAddr(netip.AddrPortFrom(ip, binary.BigEndian.Uint16(sa[2:4])))
+		copy(buf.ipBuf[:4], sa[4:8])
+		buf.udpAddr.IP = buf.ipBuf[:4]
+		buf.udpAddr.Port = int(binary.BigEndian.Uint16(sa[2:4]))
+		buf.udpAddr.Zone = ""
+		return &buf.udpAddr
 	case syscall.AF_INET6:
 		if len(sa) < 28 {
-			return getPooledAddr(netip.AddrPort{})
+			buf.udpAddr = net.UDPAddr{IP: buf.ipBuf[:0]}
+			return &buf.udpAddr
 		}
-		ip := netip.AddrFrom16(*(*[16]byte)(sa[8:24]))
-		port := binary.BigEndian.Uint16(sa[2:4])
+		copy(buf.ipBuf[:16], sa[8:24])
+		buf.udpAddr.IP = buf.ipBuf[:16]
+		buf.udpAddr.Port = int(binary.BigEndian.Uint16(sa[2:4]))
+		buf.udpAddr.Zone = ""
 		if scope := binary.NativeEndian.Uint32(sa[24:28]); scope > 0 {
 			if ifi, err := net.InterfaceByIndex(int(scope)); err == nil {
-				ip = ip.WithZone(ifi.Name)
+				buf.udpAddr.Zone = ifi.Name
 			}
 		}
-		return getPooledAddr(netip.AddrPortFrom(ip, port))
+		return &buf.udpAddr
 	default:
-		return getPooledAddr(netip.AddrPort{})
+		buf.udpAddr = net.UDPAddr{IP: buf.ipBuf[:0]}
+		return &buf.udpAddr
 	}
 }

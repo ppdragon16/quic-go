@@ -19,12 +19,31 @@ type packetBuffer struct {
 	// It is > 1 when used for coalesced packet.
 	refCount int
 
-	// addr is the remote address that sent this packet.
-	// It shares the lifecycle of the packetBuffer: when the buffer goes back
-	// to the pool (via putBack), the addr is also returned to an addr pool.
-	// The *net.UDPAddr is recycled and its IP backing array is pre-allocated
-	// (16 bytes), so filling from netip.AddrPort requires no allocation.
-	addr *net.UDPAddr
+	// udpAddr and ipBuf store the remote address inline inside the packetBuffer
+	// so the RX path needs no separate addrPool, lock, or heap allocation per
+	// packet. udpAddr.IP always aliases ipBuf[:len].
+	udpAddr net.UDPAddr
+	ipBuf   [net.IPv6len]byte
+}
+
+// setRemoteAddrFromPort populates the embedded udpAddr from addrPort without
+// heap allocation and returns a pointer to it.
+func (b *packetBuffer) setRemoteAddrFromPort(addrPort netip.AddrPort) *net.UDPAddr {
+	a := addrPort.Addr()
+	if a.Is4() {
+		ip4 := a.As4()
+		copy(b.ipBuf[:4], ip4[:])
+		b.udpAddr.IP = b.ipBuf[:4]
+	} else if a.Is6() {
+		ip6 := a.As16()
+		copy(b.ipBuf[:16], ip6[:])
+		b.udpAddr.IP = b.ipBuf[:16]
+	} else {
+		b.udpAddr.IP = b.ipBuf[:0]
+	}
+	b.udpAddr.Port = int(addrPort.Port())
+	b.udpAddr.Zone = a.Zone()
+	return &b.udpAddr
 }
 
 // Split increases the refCount.
@@ -67,16 +86,7 @@ func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
 func (b *packetBuffer) putBack() {
-	if b.addr != nil {
-		// Only pool addresses whose IP backing array is large enough to be
-		// refilled for both IPv4 and IPv6 (fillAddrFromPort needs cap >= 16).
-		// Addresses sourced from x/net or the stdlib on the non-OOB paths may
-		// have a 4-byte backing array; those are dropped and GC'd instead.
-		if cap(b.addr.IP) >= net.IPv6len {
-			getAddrPool().put(b.addr)
-		}
-		b.addr = nil
-	}
+	b.udpAddr.Zone = ""
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
 		getBufferPool().put(b)
 		return
@@ -89,17 +99,21 @@ func (b *packetBuffer) putBack() {
 }
 
 // bufferPool and largeBufferPool retain packet buffers of the normal and
-// GSO-sized capacities, respectively; addrPool retains *net.UDPAddr. They are
-// all GC-surviving (see ringPool) so a GC pass does not evict the working set
-// of receive buffers/addresses and force fresh allocations.
+// GSO-sized capacities, respectively. They are GC-surviving (see ringPool) so
+// a GC pass does not evict the working set of receive/send buffers and force
+// fresh allocations.
 var bufferPool, largeBufferPool *ringPool[*packetBuffer]
-var addrPool *ringPool[*net.UDPAddr]
 var poolInitOnce sync.Once
 
-// getBufferPool / getLargeBufferPool / getAddrPool lazily initialize the
-// GC-surviving pools on first use instead of at package init. dae_ppdn is
-// shared by users who may not use QUIC at all; deferring the ring allocation
-// (~300KB of ring storage) keeps their idle footprint near zero.
+// poolCoarseTick is a monotonic 1-second tick incremented by the background
+// sweeper goroutine. Using a coarse tick avoids a time.Now() syscall on every
+// packetBuffer.put and keeps ringEntry pointer-free (no *time.Location).
+var poolCoarseTick atomic.Uint64
+
+// getBufferPool / getLargeBufferPool lazily initialize the GC-surviving pools
+// on first use instead of at package init. dae_ppdn is shared by users who may
+// not use QUIC at all; deferring the ring allocation keeps their idle
+// footprint near zero.
 func getBufferPool() *ringPool[*packetBuffer] {
 	poolInitOnce.Do(initPools)
 	return bufferPool
@@ -108,16 +122,11 @@ func getLargeBufferPool() *ringPool[*packetBuffer] {
 	poolInitOnce.Do(initPools)
 	return largeBufferPool
 }
-func getAddrPool() *ringPool[*net.UDPAddr] {
-	poolInitOnce.Do(initPools)
-	return addrPool
-}
 
 func getPacketBuffer() *packetBuffer {
 	buf := getBufferPool().get()
 	buf.refCount = 1
 	buf.Data = buf.Data[:0]
-	buf.addr = nil
 	return buf
 }
 
@@ -125,45 +134,18 @@ func getLargePacketBuffer() *packetBuffer {
 	buf := getLargeBufferPool().get()
 	buf.refCount = 1
 	buf.Data = buf.Data[:0]
-	buf.addr = nil
 	return buf
-}
-
-// getPooledAddr returns a *net.UDPAddr from the addr pool, populated from addrPort.
-// The IP backing array is pre-allocated (16 bytes), so no allocation.
-func getPooledAddr(addrPort netip.AddrPort) *net.UDPAddr {
-	addr := getAddrPool().get()
-	fillAddrFromPort(addr, addrPort)
-	return addr
-}
-
-// fillAddrFromPort fills a *net.UDPAddr from netip.AddrPort.
-// addr.IP must have cap >= 16, which is guaranteed by the addr pool.
-func fillAddrFromPort(addr *net.UDPAddr, addrPort netip.AddrPort) {
-	a := addrPort.Addr()
-	if a.Is4() {
-		ip4 := a.As4()
-		addr.IP = addr.IP[:4]
-		copy(addr.IP, ip4[:])
-	} else if a.Is6() {
-		ip6 := a.As16()
-		addr.IP = addr.IP[:16]
-		copy(addr.IP, ip6[:])
-	} else {
-		addr.IP = addr.IP[:0]
-	}
-	addr.Port = int(addrPort.Port())
-	addr.Zone = a.Zone()
 }
 
 const (
 	// poolTTL is how long a released object may sit idle in a ring before a
 	// background sweeper demotes it to the GC-cleared overflow pool, so an idle
 	// process does not hold onto peak memory forever.
-	poolTTL = 3 * time.Minute
+	poolTTL      = 3 * time.Minute
+	poolTTLTicks = uint64(poolTTL / time.Second)
 
 	// poolSweepBatch caps how many expired entries the sweeper demotes from one
-	// ring per pass, so it never holds a ring's lock long enough to stall
+	// ring shard per pass, so it never holds a shard lock long enough to stall
 	// get/put. Leftover expired entries are drained on later passes.
 	poolSweepBatch = 512
 
@@ -171,19 +153,41 @@ const (
 	// retain across GCs (8 MiB, mirroring the outbound/pool budget).
 	packetBufferByteBudget = 8 << 20
 
-	// addrRingCapacity caps how many pooled addresses the addr ring retains
-	// across GCs (~4096 × ~56 B ≈ 229 KiB).
-	addrRingCapacity = 4096
+	// ringPoolShards is the number of cache-line-isolated ring shards.
+	ringPoolShards = 4
 )
 
-// ringEntry is a pooled object plus the time it was returned to the pool.
+// ringEntry is a pooled object plus the coarse tick when it was returned to
+// the pool (16 bytes on 64-bit, half the size of time.Time, and no *time.Location
+// pointer for the GC to scan).
 type ringEntry[T any] struct {
 	v       T
-	putTime time.Time
+	putTick uint64
 }
 
-// ringPool is a bounded, GC-surviving LIFO ring of T with a GC-cleared
-// sync.Pool overflow.
+type ringShard[T any] struct {
+	mu      sync.Mutex
+	buf     []ringEntry[T] // fixed size == cap == shardCapacity (a power of two)
+	head    int            // index of the oldest entry
+	n       int            // number of live entries
+	mask    int
+	nAtomic atomic.Int32 // shadow of n for lock-free empty/full hint
+
+	// Pad mutex + ring fields away from counters to prevent false sharing.
+	_ [64]byte
+
+	gets    atomic.Uint64 // get() calls routed to this shard
+	puts    atomic.Uint64 // put() calls routed to this shard
+	ringHit atomic.Uint64 // served directly by the GC-surviving ring
+	poolHit atomic.Uint64 // served by the GC-cleared sync.Pool overflow
+	alloc   atomic.Uint64 // both missed: served by a fresh newFn allocation
+	demoted atomic.Uint64 // ring entries evicted to the overflow
+
+	_ [16]byte // pad to full cache line boundary
+}
+
+// ringPool is a sharded, bounded, GC-surviving LIFO ring of T with a
+// GC-cleared sync.Pool overflow.
 //
 // Unlike a plain sync.Pool it is not cleared by the GC: the ring keeps the
 // steady-state working set alive across GC cycles, avoiding the allocation
@@ -196,110 +200,164 @@ type ringEntry[T any] struct {
 // trickle only keeps the few most-recent objects warm: with LIFO the deeper
 // (oldest) entries age out untouched and are reclaimed by the sweeper.
 type ringPool[T any] struct {
-	newFn func() T
-
-	spool sync.Pool // GC-cleared overflow: ring misses / evictions
-
-	mu   sync.Mutex
-	buf  []ringEntry[T] // fixed size == cap == capacity (a power of two)
-	head int            // index of the oldest entry
-	n    int            // number of live entries
-	mask int
-
-	// byteSize is the approximate bytes retained per pooled object, used for
-	// the retained-bytes summary in PoolStats.
-	byteSize int
-
-	// Cumulative counters, surfaced via PoolStats. Updated with atomics so
-	// they never contend with the ring mutex on the hot path.
-	gets    atomic.Uint64 // get() calls
-	puts    atomic.Uint64 // put() calls
-	ringHit atomic.Uint64 // served directly by the GC-surviving ring
-	poolHit atomic.Uint64 // served by the GC-cleared sync.Pool overflow
-	alloc   atomic.Uint64 // both missed: served by a fresh newFn allocation
-	demoted atomic.Uint64 // ring entries evicted to the overflow (sweeper / expired-head reuse)
+	newFn     func() T
+	spool     sync.Pool // GC-cleared overflow: ring misses / evictions
+	shards    []ringShard[T]
+	shardMask uintptr
+	byteSize  int
 }
 
-// newRingPool creates a pool with a ring of the given capacity (must be a power
-// of two) and an approximate per-object byte size.
+// newRingPool creates a pool with a total ring capacity (must be a power of
+// two) split across cache-line-isolated shards and an approximate per-object
+// byte size.
 func newRingPool[T any](newFn func() T, capacity, byteSize int) *ringPool[T] {
-	return &ringPool[T]{
-		newFn:    newFn,
-		buf:      make([]ringEntry[T], capacity),
-		mask:     capacity - 1,
-		byteSize: byteSize,
+	nShards := 1
+	if capacity >= ringPoolShards*4 {
+		nShards = ringPoolShards
 	}
+	shardCap := capacity / nShards
+	shards := make([]ringShard[T], nShards)
+	for i := range shards {
+		shards[i].buf = make([]ringEntry[T], shardCap)
+		shards[i].mask = shardCap - 1
+	}
+	return &ringPool[T]{
+		newFn:     newFn,
+		shards:    shards,
+		shardMask: uintptr(nShards - 1),
+		byteSize:  byteSize,
+	}
+}
+
+//go:nosplit
+func (p *ringPool[T]) pickShard() int {
+	if p.shardMask == 0 {
+		return 0
+	}
+	var probe uintptr
+	return int((uintptr(unsafe.Pointer(&probe)) >> 13) & p.shardMask)
 }
 
 // get returns an object from the ring, the overflow pool, or a fresh allocation.
 func (p *ringPool[T]) get() T {
-	p.gets.Add(1)
-	if v, ok := p.pop(); ok {
-		p.ringHit.Add(1)
+	homeIdx := p.pickShard()
+	home := &p.shards[homeIdx]
+	home.gets.Add(1)
+
+	if v, ok := home.pop(); ok {
+		home.ringHit.Add(1)
 		return v
 	}
+	nShards := len(p.shards)
+	for off := 1; off < nShards; off++ {
+		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
+		if v, ok := s.pop(); ok {
+			home.ringHit.Add(1)
+			return v
+		}
+	}
 	if v := p.spool.Get(); v != nil {
-		p.poolHit.Add(1)
+		home.poolHit.Add(1)
 		return v.(T)
 	}
-	p.alloc.Add(1)
+	home.alloc.Add(1)
 	return p.newFn()
 }
 
-// pop removes and returns the newest (LIFO) object, or false if the ring is empty.
-func (p *ringPool[T]) pop() (T, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.n == 0 {
+// pop removes and returns the newest (LIFO) object from the shard, or false if empty.
+func (s *ringShard[T]) pop() (T, bool) {
+	if s.nAtomic.Load() == 0 {
 		var zero T
 		return zero, false
 	}
-	idx := (p.head + p.n - 1) & p.mask
-	e := p.buf[idx]
-	p.buf[idx] = ringEntry[T]{}
-	p.n--
+	s.mu.Lock()
+	if s.n == 0 {
+		s.mu.Unlock()
+		var zero T
+		return zero, false
+	}
+	idx := (s.head + s.n - 1) & s.mask
+	e := s.buf[idx]
+	s.buf[idx] = ringEntry[T]{}
+	s.n--
+	s.nAtomic.Store(int32(s.n))
+	s.mu.Unlock()
 	return e.v, true
 }
 
-// put returns v to the ring, or to the overflow pool if the ring is full.
-func (p *ringPool[T]) put(v T) {
-	p.puts.Add(1)
-	now := time.Now()
-	p.mu.Lock()
-	if p.n == len(p.buf) {
+func (s *ringShard[T]) tryPut(v T, nowTick uint64, spool *sync.Pool) bool {
+	s.mu.Lock()
+	if s.n == len(s.buf) {
 		// Ring full. Reuse the head slot only if its entry has already
 		// expired — entries are inserted in time order so the head is the
 		// oldest. The replaced object is demoted to the GC-cleared overflow,
 		// same as the sweeper, so it stays reusable until GC.
-		if now.Sub(p.buf[p.head].putTime) > poolTTL {
-			p.spool.Put(p.buf[p.head].v)
-			p.demoted.Add(1)
-			p.buf[p.head] = ringEntry[T]{v: v, putTime: now}
-			p.head = (p.head + 1) & p.mask
-			p.mu.Unlock()
-			return
+		headTick := s.buf[s.head].putTick
+		if nowTick > headTick && nowTick-headTick > poolTTLTicks {
+			evicted := s.buf[s.head].v
+			s.buf[s.head] = ringEntry[T]{v: v, putTick: nowTick}
+			s.head = (s.head + 1) & s.mask
+			s.mu.Unlock()
+			spool.Put(evicted)
+			s.demoted.Add(1)
+			return true
 		}
-		p.mu.Unlock()
-		p.spool.Put(v)
-		return
+		s.mu.Unlock()
+		return false
 	}
-	p.buf[(p.head+p.n)&p.mask] = ringEntry[T]{v: v, putTime: now}
-	p.n++
-	p.mu.Unlock()
+	s.buf[(s.head+s.n)&s.mask] = ringEntry[T]{v: v, putTick: nowTick}
+	s.n++
+	s.nAtomic.Store(int32(s.n))
+	s.mu.Unlock()
+	return true
 }
 
-// sweep demotes entries that have sat idle since before expiredBefore from the
-// ring into the GC-cleared overflow pool. It drains at most poolSweepBatch
-// entries per call so the ring lock is never held for long.
-func (p *ringPool[T]) sweep(expiredBefore time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i := 0; i < poolSweepBatch && p.n > 0 && p.buf[p.head].putTime.Before(expiredBefore); i++ {
-		p.spool.Put(p.buf[p.head].v)
-		p.demoted.Add(1)
-		p.buf[p.head] = ringEntry[T]{}
-		p.head = (p.head + 1) & p.mask
-		p.n--
+// put returns v to the ring, or to the overflow pool if all ring shards are full.
+func (p *ringPool[T]) put(v T) {
+	homeIdx := p.pickShard()
+	home := &p.shards[homeIdx]
+	home.puts.Add(1)
+	nowTick := poolCoarseTick.Load()
+
+	if home.tryPut(v, nowTick, &p.spool) {
+		return
+	}
+	nShards := len(p.shards)
+	for off := 1; off < nShards; off++ {
+		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
+		if int(s.nAtomic.Load()) < len(s.buf) && s.tryPut(v, nowTick, &p.spool) {
+			return
+		}
+	}
+	p.spool.Put(v)
+}
+
+// sweep demotes entries that have sat idle for more than poolTTLTicks from each
+// shard into the GC-cleared overflow pool.
+func (p *ringPool[T]) sweep(nowTick uint64) {
+	if nowTick <= poolTTLTicks {
+		return
+	}
+	expiredBefore := nowTick - poolTTLTicks
+	for idx := range p.shards {
+		s := &p.shards[idx]
+		if s.nAtomic.Load() == 0 {
+			continue
+		}
+		s.mu.Lock()
+		var demoted uint64
+		for i := 0; i < poolSweepBatch && s.n > 0 && s.buf[s.head].putTick < expiredBefore; i++ {
+			p.spool.Put(s.buf[s.head].v)
+			demoted++
+			s.buf[s.head] = ringEntry[T]{}
+			s.head = (s.head + 1) & s.mask
+			s.n--
+		}
+		if demoted > 0 {
+			s.nAtomic.Store(int32(s.n))
+			s.demoted.Add(demoted)
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -343,29 +401,31 @@ func (s PoolStats) InFlight() uint64 {
 	return s.Gets - s.Puts
 }
 
-// stats snapshots one ring pool. Occupancy is read under the ring mutex so it
-// is consistent; the counters are atomic loads.
+// stats snapshots one ring pool across all shards.
 func (p *ringPool[T]) stats() PoolStats {
-	p.mu.Lock()
-	n := p.n
-	p.mu.Unlock()
-	return PoolStats{
-		Gets:      p.gets.Load(),
-		Puts:      p.puts.Load(),
-		RingHit:   p.ringHit.Load(),
-		PoolHit:   p.poolHit.Load(),
-		Alloc:     p.alloc.Load(),
-		Demoted:   p.demoted.Load(),
-		Occupancy: n,
-		Max:       len(p.buf),
-		ByteSize:  p.byteSize,
+	st := PoolStats{ByteSize: p.byteSize}
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		n := s.n
+		s.mu.Unlock()
+		st.Gets += s.gets.Load()
+		st.Puts += s.puts.Load()
+		st.RingHit += s.ringHit.Load()
+		st.PoolHit += s.poolHit.Load()
+		st.Alloc += s.alloc.Load()
+		st.Demoted += s.demoted.Load()
+		st.Occupancy += n
+		st.Max += len(s.buf)
 	}
+	return st
 }
 
-// PacketBufferPoolStats returns snapshots of the three GC-surviving pools: the
-// normal packet buffers, the large (GSO) packet buffers, and the addresses.
+// PacketBufferPoolStats returns snapshots of the GC-surviving packet buffer
+// pools. Remote UDP addresses are now embedded directly inside packetBuffer, so
+// the third return value is always zero-valued for API compatibility.
 func PacketBufferPoolStats() (buffer, large, addr PoolStats) {
-	return getBufferPool().stats(), getLargeBufferPool().stats(), getAddrPool().stats()
+	return getBufferPool().stats(), getLargeBufferPool().stats(), PoolStats{}
 }
 
 // ringCapacity returns the ring capacity for a buffer of bufSize bytes: the
@@ -380,31 +440,36 @@ func ringCapacity(bufSize int) int {
 	return c
 }
 
-// initPools lazily initializes the three GC-surviving pools and starts the
-// background sweeper. It is invoked via sync.Once from the getters above, so
-// the ring storage is only allocated when a QUIC connection first needs it.
+// initPools lazily initializes the GC-surviving pools and starts the
+// background coarse clock / sweeper. It is invoked via sync.Once from the
+// getters above, so the ring storage is only allocated when a QUIC connection
+// first needs it.
 func initPools() {
 	bufferPool = newRingPool(func() *packetBuffer {
-		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
+		pb := &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
+		pb.udpAddr.IP = pb.ipBuf[:0]
+		return pb
 	}, ringCapacity(protocol.MaxPacketBufferSize), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxPacketBufferSize)
 	largeBufferPool = newRingPool(func() *packetBuffer {
-		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
+		pb := &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
+		pb.udpAddr.IP = pb.ipBuf[:0]
+		return pb
 	}, ringCapacity(protocol.MaxLargePacketBufferSize), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxLargePacketBufferSize)
-	addrPool = newRingPool(func() *net.UDPAddr {
-		return &net.UDPAddr{IP: make([]byte, 16)}
-	}, addrRingCapacity, int(unsafe.Sizeof(net.UDPAddr{}))+net.IPv6len)
 
-	// Background sweeper: periodically demote expired objects from each ring
-	// into the GC-cleared overflow pool, so an idle process's peak memory is
-	// actually released on the next GC.
+	// Background coarse clock and sweeper: ticks poolCoarseTick once per second
+	// and periodically demotes expired objects from each ring into the
+	// GC-cleared overflow pool, so an idle process's peak memory is actually
+	// released on the next GC.
 	go func() {
-		t := time.NewTicker(poolTTL / 2)
+		const sweepIntervalTicks = poolTTLTicks / 2
+		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for range t.C {
-			expiredBefore := time.Now().Add(-poolTTL)
-			bufferPool.sweep(expiredBefore)
-			largeBufferPool.sweep(expiredBefore)
-			addrPool.sweep(expiredBefore)
+			tick := poolCoarseTick.Add(1)
+			if tick%sweepIntervalTicks == 0 {
+				bufferPool.sweep(tick)
+				largeBufferPool.sweep(tick)
+			}
 		}
 	}()
 }

@@ -79,13 +79,8 @@ func (r *wrappedOOBRead) read(c *oobConn, refill int) (int, error) {
 
 func (r *wrappedOOBRead) datagram(c *oobConn, i int) (payload, oob []byte, addr *net.UDPAddr) {
 	msg := r.messages[i]
-	buffer := c.buffers[i]
 	payload = msg.Buffers[0][:msg.N]
 	oob = msg.OOB[:msg.NN]
-	// The *net.UDPAddr is allocated by the batch reader; storing it on the
-	// buffer lets putBack recycle it via the addr pool.
-	if udpAddr, ok := msg.Addr.(*net.UDPAddr); ok {
-		buffer.addr = udpAddr
-	}
-	return payload, oob, buffer.addr
+	udpAddr, _ := msg.Addr.(*net.UDPAddr)
+	return payload, oob, udpAddr
 }
