@@ -82,9 +82,6 @@ func ConfigureTLSConfig(tlsConf *utls.Config) *utls.Config {
 // both the config passed in and any config returned by GetConfigForClient (the
 // latter is the one the QUIC stack actually uses for the handshake).
 func configureTLSConfig(tlsConf *utls.Config, configure func(*utls.Config)) *utls.Config {
-	if configure != nil {
-		configure(tlsConf)
-	}
 	// The utls.Config used to setup the quic.Listener needs to have the GetConfigForClient callback set.
 	// That way, we can get the QUIC version and set the correct ALPN value.
 	return &utls.Config{

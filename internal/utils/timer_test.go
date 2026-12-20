@@ -95,6 +95,27 @@ func TestTimerZeroDeadline(t *testing.T) {
 		t.Fatal("timer should not have fired")
 	case <-time.After(testDuration):
 	}
+
+	// Resetting from a zero deadline to a non-zero deadline must not deadlock
+	// and must arm the timer.
+	timer.Reset(time.Now().Add(testDuration))
+	select {
+	case <-timer.Chan():
+	case <-time.After(2 * testDuration):
+		t.Fatal("timer should have fired after Reset from zero deadline")
+	}
+
+	// Resetting an armed timer to zero deadline must stop it, and a subsequent
+	// non-zero Reset must arm it again without deadlocking.
+	timer.SetRead()
+	timer.Reset(time.Now().Add(time.Hour))
+	timer.Reset(time.Time{})
+	timer.Reset(time.Now().Add(testDuration))
+	select {
+	case <-timer.Chan():
+	case <-time.After(2 * testDuration):
+		t.Fatal("timer should have fired after armed -> zero -> non-zero Reset")
+	}
 }
 
 func TestTimerSameDeadline(t *testing.T) {

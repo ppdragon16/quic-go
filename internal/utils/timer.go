@@ -29,12 +29,12 @@ func (t *Timer) Reset(deadline time.Time) {
 		return
 	}
 
-	// We need to drain the timer if the value from its channel was not read yet.
-	// See https://groups.google.com/forum/#!topic/golang-dev/c9UUfASVPoU
-	if !t.t.Stop() && !t.read {
-		<-t.t.C
-	}
-	if !deadline.IsZero() {
+	// Since Go 1.23, time.Timer.Stop and time.Timer.Reset synchronously clear
+	// any unread value from t.t.C, so no manual channel drain is required and
+	// Reset can be called directly without a preceding Stop().
+	if deadline.IsZero() {
+		t.t.Stop()
+	} else {
 		t.t.Reset(time.Until(deadline))
 	}
 
