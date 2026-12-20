@@ -776,6 +776,9 @@ func (s *connection) handleHandshakeComplete(now time.Time) error {
 	defer close(s.handshakeCompleteChan)
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
+	for _, p := range s.undecryptablePackets {
+		p.buffer.MaybeRelease()
+	}
 	s.undecryptablePackets = nil
 
 	s.connIDManager.SetHandshakeComplete()
@@ -1479,7 +1482,11 @@ func (s *connection) handleHandshakeEvents(now time.Time) error {
 			close(s.earlyConnReadyChan)
 		case handshake.EventReceivedReadKeys:
 			// Queue all packets for decryption that have been undecryptable so far.
-			s.undecryptablePacketsToProcess = s.undecryptablePackets
+			// Append rather than overwrite: a single handleHandshakeEvents loop can
+			// emit multiple EventReceivedReadKeys (e.g. 0-RTT Read keys followed by
+			// Handshake Read keys on a multi-packet ClientHello), and overwriting
+			// with nil on the second event would drop and leak the queued packets.
+			s.undecryptablePacketsToProcess = append(s.undecryptablePacketsToProcess, s.undecryptablePackets...)
 			s.undecryptablePackets = nil
 		case handshake.EventDiscard0RTTKeys:
 			err = s.dropEncryptionLevel(protocol.Encryption0RTT, now)
