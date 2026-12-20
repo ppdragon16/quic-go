@@ -117,7 +117,7 @@ func (c *connection) openRequestStream(
 	var datagrams *datagrammer
 	var setter errorSetter
 	if c.enableDatagrams {
-		datagrams = newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+		datagrams = c.newStreamDatagrammer(str.StreamID())
 		setter = datagrams
 	}
 	c.streamMx.Lock()
@@ -157,7 +157,7 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 	var datagrams *datagrammer
 	var setter errorSetter
 	if c.enableDatagrams {
-		datagrams = newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+		datagrams = c.newStreamDatagrammer(str.StreamID())
 		setter = datagrams
 	}
 	if c.perspective == protocol.PerspectiveServer {
@@ -294,6 +294,30 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 
 type prefixDatagramSender interface {
 	SendDatagramWithPrefix(prefix, payload []byte) error
+}
+
+func (c *connection) newStreamDatagrammer(streamID protocol.StreamID) *datagrammer {
+	// Quarter-stream-ID varint prefix is immutable for the lifetime of the stream.
+	// Pre-encoding it once avoids a per-datagram stack-buffer heap escape on the
+	// SendDatagramWithPrefix interface call.
+	prefix := quicvarint.Append(nil, uint64(streamID/4))
+	if s, ok := c.Connection.(prefixDatagramSender); ok {
+		return newDatagrammer(func(b []byte) error {
+			return s.SendDatagramWithPrefix(prefix, b)
+		}, c.ReleaseDatagram)
+	}
+	return newDatagrammer(func(b []byte) error {
+		return c.sendDatagramWithPrefix(prefix, b)
+	}, c.ReleaseDatagram)
+}
+
+func (c *connection) sendDatagramWithPrefix(prefix, b []byte) error {
+	buf := quicpool.GetBuffer(len(prefix) + len(b))
+	data := append(buf[:0], prefix...)
+	data = append(data, b...)
+	err := c.Connection.SendDatagram(data)
+	quicpool.PutBuffer(buf)
+	return err
 }
 
 func (c *connection) sendDatagram(streamID protocol.StreamID, b []byte) error {

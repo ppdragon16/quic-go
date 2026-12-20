@@ -21,12 +21,22 @@ var errHijacked = errors.New("hijacked")
 
 type frameParser struct {
 	r                   io.Reader
+	qr                  quicvarint.Reader
 	conn                quic.Connection
 	unknownFrameHandler unknownFrameHandlerFunc
+
+	// Reusable frame structs returned by ParseNext to avoid per-frame heap
+	// allocations on the streaming DATA/HEADERS read path. Callers do not
+	// retain the returned pointer across subsequent ParseNext calls.
+	dataFrame    dataFrame
+	headersFrame headersFrame
 }
 
 func (p *frameParser) ParseNext() (frame, error) {
-	qr := quicvarint.NewReader(p.r)
+	if p.qr == nil {
+		p.qr = quicvarint.NewReader(p.r)
+	}
+	qr := p.qr
 	for {
 		t, err := quicvarint.Read(qr)
 		if err != nil {
@@ -59,9 +69,11 @@ func (p *frameParser) ParseNext() (frame, error) {
 
 		switch t {
 		case 0x0:
-			return &dataFrame{Length: l}, nil
+			p.dataFrame.Length = l
+			return &p.dataFrame, nil
 		case 0x1:
-			return &headersFrame{Length: l}, nil
+			p.headersFrame.Length = l
+			return &p.headersFrame, nil
 		case 0x4:
 			return parseSettingsFrame(p.r, l)
 		case 0x3: // CANCEL_PUSH

@@ -15,6 +15,7 @@ var _ Reader = &bytes.Reader{}
 
 type byteReader struct {
 	io.Reader
+	buf [1]byte
 }
 
 var _ Reader = &byteReader{}
@@ -26,16 +27,15 @@ func NewReader(r io.Reader) Reader {
 	if r, ok := r.(Reader); ok {
 		return r
 	}
-	return &byteReader{r}
+	return &byteReader{Reader: r}
 }
 
 func (r *byteReader) ReadByte() (byte, error) {
-	var b [1]byte
-	n, err := r.Reader.Read(b[:])
+	n, err := r.Reader.Read(r.buf[:])
 	if n == 1 && err == io.EOF {
 		err = nil
 	}
-	return b[0], err
+	return r.buf[0], err
 }
 
 // Writer implements both the io.ByteWriter and io.Writer interfaces.
@@ -48,6 +48,7 @@ var _ Writer = &bytes.Buffer{}
 
 type byteWriter struct {
 	io.Writer
+	buf [1]byte
 }
 
 var _ Writer = &byteWriter{}
@@ -59,10 +60,11 @@ func NewWriter(w io.Writer) Writer {
 	if w, ok := w.(Writer); ok {
 		return w
 	}
-	return &byteWriter{w}
+	return &byteWriter{Writer: w}
 }
 
 func (w *byteWriter) WriteByte(c byte) error {
-	_, err := w.Writer.Write([]byte{c})
+	w.buf[0] = c
+	_, err := w.Writer.Write(w.buf[:])
 	return err
 }
