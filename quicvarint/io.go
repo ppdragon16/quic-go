@@ -31,11 +31,21 @@ func NewReader(r io.Reader) Reader {
 }
 
 func (r *byteReader) ReadByte() (byte, error) {
-	n, err := r.Reader.Read(r.buf[:])
-	if n == 1 && err == io.EOF {
-		err = nil
+	// Per io.Reader contract, (0, nil) means "nothing happened" and must not
+	// be treated as EOF or return a stale byte from a previous ReadByte call.
+	for range 100 {
+		n, err := r.Reader.Read(r.buf[:])
+		if n == 1 {
+			if err == io.EOF {
+				err = nil
+			}
+			return r.buf[0], err
+		}
+		if err != nil {
+			return 0, err
+		}
 	}
-	return r.buf[0], err
+	return 0, io.ErrNoProgress
 }
 
 // Writer implements both the io.ByteWriter and io.Writer interfaces.
@@ -65,6 +75,9 @@ func NewWriter(w io.Writer) Writer {
 
 func (w *byteWriter) WriteByte(c byte) error {
 	w.buf[0] = c
-	_, err := w.Writer.Write(w.buf[:])
+	n, err := w.Writer.Write(w.buf[:])
+	if err == nil && n == 0 {
+		return io.ErrShortWrite
+	}
 	return err
 }

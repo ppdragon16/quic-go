@@ -98,3 +98,47 @@ func TestWriterFailure(t *testing.T) {
 	err := w.WriteByte(0)
 	require.Equal(t, io.ErrShortBuffer, err)
 }
+
+type scriptedReader struct {
+	reads []func([]byte) (int, error)
+	idx   int
+}
+
+func (r *scriptedReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.reads) {
+		return 0, nil
+	}
+	fn := r.reads[r.idx]
+	r.idx++
+	return fn(p)
+}
+
+func TestReaderEmptyReadsAndNoStaleByte(t *testing.T) {
+	sr := &scriptedReader{
+		reads: []func([]byte) (int, error){
+			func(p []byte) (int, error) { p[0] = 0xAB; return 1, nil },
+			func(_ []byte) (int, error) { return 0, nil }, // transient empty read
+			func(p []byte) (int, error) { p[0] = 0xCD; return 1, nil },
+			func(_ []byte) (int, error) { return 0, io.EOF }, // error must return 0, not stale 0xCD
+		},
+	}
+	r := NewReader(sr)
+
+	b, err := r.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(0xAB), b)
+
+	b, err = r.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(0xCD), b)
+
+	b, err = r.ReadByte()
+	require.Equal(t, io.EOF, err)
+	require.Equal(t, byte(0), b)
+
+	// Consecutive (0, nil) reads must fail with io.ErrNoProgress, never return stale byte.
+	empty := NewReader(&scriptedReader{})
+	b, err = empty.ReadByte()
+	require.Equal(t, io.ErrNoProgress, err)
+	require.Equal(t, byte(0), b)
+}
