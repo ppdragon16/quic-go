@@ -1,8 +1,10 @@
 package quic
 
 import (
+	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/ackhandler"
@@ -67,14 +69,18 @@ type framer struct {
 	activeStreams map[protocol.StreamID]queuedStream
 	// streamQueue contains the active streams, indexed by urgency (0-7).
 	// Lower urgencies are sent first.
-	streamQueue              [8]streamPriorityBucket
+	streamQueue [8]streamPriorityBucket
+	// activeUrgencyMask has bit (1<<urgency) set iff streamQueue[urgency].Len() > 0.
+	// Written only under mutex; read lock-free in HasData().
+	activeUrgencyMask        atomic.Uint32
 	streamsWithControlFrames map[protocol.StreamID]streamControlFrameGetter
 
 	controlFrameMutex          sync.Mutex
 	controlFrames              []wire.Frame
 	pathResponses              []*wire.PathResponseFrame
+	hasControlFrames           atomic.Bool // written only under controlFrameMutex; read lock-free in HasData()
 	connFlowController         flowcontrol.ConnectionFlowController
-	queuedTooManyControlFrames bool
+	queuedTooManyControlFrames atomic.Bool
 }
 
 func newFramer(connFlowController flowcontrol.ConnectionFlowController) *framer {
@@ -85,22 +91,12 @@ func newFramer(connFlowController flowcontrol.ConnectionFlowController) *framer 
 	}
 }
 
+func (f *framer) updateHasControlFrames() {
+	f.hasControlFrames.Store(len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0)
+}
+
 func (f *framer) HasData() bool {
-	f.mutex.Lock()
-	var hasData bool
-	for urgency := range f.streamQueue {
-		if f.streamQueue[urgency].Len() > 0 {
-			hasData = true
-			break
-		}
-	}
-	f.mutex.Unlock()
-	if hasData {
-		return true
-	}
-	f.controlFrameMutex.Lock()
-	defer f.controlFrameMutex.Unlock()
-	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
+	return f.activeUrgencyMask.Load() != 0 || f.hasControlFrames.Load()
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {
@@ -115,14 +111,16 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 			return
 		}
 		f.pathResponses = append(f.pathResponses, pr)
+		f.hasControlFrames.Store(true)
 		return
 	}
 	// This is a hack.
 	if len(f.controlFrames) >= maxControlFrames {
-		f.queuedTooManyControlFrames = true
+		f.queuedTooManyControlFrames.Store(true)
 		return
 	}
 	f.controlFrames = append(f.controlFrames, frame)
+	f.hasControlFrames.Store(true)
 }
 
 func (f *framer) Append(
@@ -141,7 +139,11 @@ func (f *framer) Append(
 	f.mutex.Lock()
 	// pop STREAM frames, until less than 128 bytes are left in the packet.
 	// Streams of a lower urgency are served first.
-	for urgency := range f.streamQueue {
+	mask := f.activeUrgencyMask.Load()
+	newMask := mask
+	for mask != 0 && protocol.MinStreamFrameSize <= maxLen {
+		urgency := bits.TrailingZeros32(mask)
+		mask &^= 1 << uint(urgency)
 		bucket := &f.streamQueue[urgency]
 		numActiveStreams := bucket.Len()
 
@@ -151,6 +153,9 @@ func (f *framer) Append(
 			}
 			sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
 			if sf.Frame != nil {
+				if cap(streamFrames) == 0 {
+					streamFrames = ackhandler.GetStreamFrames()
+				}
 				streamFrames = append(streamFrames, sf)
 				maxLen -= sf.Frame.Length(v)
 				lastFrame = sf
@@ -165,11 +170,20 @@ func (f *framer) Append(
 					f.controlFrames = append(f.controlFrames, blocked)
 					break
 				}
+				if cap(frames) == 0 {
+					frames = ackhandler.GetFrames()
+				}
 				frames = append(frames, ackhandler.Frame{Frame: blocked})
 				maxLen -= l
 				controlFrameLen += l
 			}
 		}
+		if bucket.Len() == 0 {
+			newMask &^= 1 << uint(urgency)
+		}
+	}
+	if newMask != f.activeUrgencyMask.Load() {
+		f.activeUrgencyMask.Store(newMask)
 	}
 
 	// The only way to become blocked on connection-level flow control is by sending STREAM frames.
@@ -178,6 +192,9 @@ func (f *framer) Append(
 		l := blocked.Length(v)
 		// In case it doesn't fit, queue it for the next packet.
 		if maxLen >= l {
+			if cap(frames) == 0 {
+				frames = ackhandler.GetFrames()
+			}
 			frames = append(frames, ackhandler.Frame{Frame: blocked})
 			controlFrameLen += l
 		} else {
@@ -186,6 +203,7 @@ func (f *framer) Append(
 	}
 
 	f.mutex.Unlock()
+	f.updateHasControlFrames()
 	f.controlFrameMutex.Unlock()
 
 	if lastFrame.Frame != nil {
@@ -210,9 +228,16 @@ func (f *framer) appendControlFrames(
 		frame := f.pathResponses[0]
 		frameLen := frame.Length(v)
 		if frameLen <= maxLen {
+			if cap(frames) == 0 {
+				frames = ackhandler.GetFrames()
+			}
 			frames = append(frames, ackhandler.Frame{Frame: frame})
 			length += frameLen
+			f.pathResponses[0] = nil
 			f.pathResponses = f.pathResponses[1:]
+			if len(f.pathResponses) == 0 {
+				f.pathResponses = nil
+			}
 		}
 	}
 
@@ -230,6 +255,9 @@ func (f *framer) appendControlFrames(
 		if !ok {
 			continue
 		}
+		if cap(frames) == 0 {
+			frames = ackhandler.GetFrames()
+		}
 		frames = append(frames, fr)
 		length += fr.Frame.Length(v)
 		if hasMore {
@@ -240,14 +268,19 @@ func (f *framer) appendControlFrames(
 	}
 
 	for len(f.controlFrames) > 0 {
-		frame := f.controlFrames[len(f.controlFrames)-1]
+		idx := len(f.controlFrames) - 1
+		frame := f.controlFrames[idx]
 		frameLen := frame.Length(v)
 		if length+frameLen > maxLen {
 			break
 		}
+		if cap(frames) == 0 {
+			frames = ackhandler.GetFrames()
+		}
 		frames = append(frames, ackhandler.Frame{Frame: frame})
 		length += frameLen
-		f.controlFrames = f.controlFrames[:len(f.controlFrames)-1]
+		f.controlFrames[idx] = nil
+		f.controlFrames = f.controlFrames[:idx]
 	}
 
 	return frames, length
@@ -259,7 +292,7 @@ func (f *framer) appendControlFrames(
 // The correct solution would be to queue frames with their respective structs.
 // See https://github.com/daeuniverse/quic-go/issues/4271 for the queueing of stream-related control frames.
 func (f *framer) QueuedTooManyControlFrames() bool {
-	return f.queuedTooManyControlFrames
+	return f.queuedTooManyControlFrames.Load()
 }
 
 func (f *framer) AddActiveStream(id protocol.StreamID, str sendStreamI) {
@@ -282,6 +315,7 @@ func (f *framer) enqueueStream(id protocol.StreamID, urgency int8, incremental b
 		bucket.NonIncremental.Push(id, generation)
 	}
 	f.activeStreams[id] = queuedStream{sendStreamI: str, generation: generation}
+	f.activeUrgencyMask.Store(f.activeUrgencyMask.Load() | (1 << uint(urgency)))
 }
 
 // UpdateStreamPriority re-queues a stream whose priority changed. The stream's
@@ -305,6 +339,7 @@ func (f *framer) AddStreamWithControlFrames(id protocol.StreamID, str streamCont
 	f.controlFrameMutex.Lock()
 	if _, ok := f.streamsWithControlFrames[id]; !ok {
 		f.streamsWithControlFrames[id] = str
+		f.hasControlFrames.Store(true)
 	}
 	f.controlFrameMutex.Unlock()
 }
@@ -407,6 +442,7 @@ func (f *framer) Handle0RTTRejection() {
 	for urgency := range f.streamQueue {
 		f.streamQueue[urgency].Clear()
 	}
+	f.activeUrgencyMask.Store(0)
 	for id := range f.activeStreams {
 		delete(f.activeStreams, id)
 	}
@@ -422,4 +458,5 @@ func (f *framer) Handle0RTTRejection() {
 		}
 	}
 	f.controlFrames = slices.Delete(f.controlFrames, j, len(f.controlFrames))
+	f.updateHasControlFrames()
 }

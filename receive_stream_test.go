@@ -72,7 +72,7 @@ func TestReceiveStreamReadData(t *testing.T) {
 	gomock.InOrder(
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(11), false, now),
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(14), false, now),
-		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(3)).Times(2),
+		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(6)),
 	)
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 8, Data: []byte{'f', 'o', 'o'}}, now))
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 11, Data: []byte{'b', 'a', 'r'}}, now))
@@ -86,7 +86,7 @@ func TestReceiveStreamReadData(t *testing.T) {
 	gomock.InOrder(
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(20), false, now),
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(17), false, now),
-		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(3)).Times(2),
+		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(6)),
 	)
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 17, Data: []byte{'b', 'a', 'z'}}, now))
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 14, Data: []byte{'f', 'o', 'o'}}, now))
@@ -140,8 +140,7 @@ func TestReceiveStreamReadOverlappingData(t *testing.T) {
 	gomock.InOrder(
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(8), false, now),
 		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(10), false, now),
-		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(4)),
-		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(2)),
+		mockFC.EXPECT().AddBytesRead(protocol.ByteCount(6)),
 	)
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 4, Data: []byte{'f', 'o', 'o', 'b'}}, now))
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 6, Data: []byte{'o', 'b', 'a', 'r'}}, now))
@@ -301,7 +300,7 @@ func TestReceiveStreamEOFWithData(t *testing.T) {
 	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(2), false, now)
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 2, Data: []byte{0xbe, 0xef}, Fin: true}, now))
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte{0xde, 0xad}}, now))
-	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(2)).Times(2)
+	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(4))
 	mockSender.EXPECT().onStreamCompleted(protocol.StreamID(42))
 
 	strWithTimeout := &readerWithTimeout{Reader: str, Timeout: time.Second}
@@ -321,7 +320,6 @@ func TestReceiveStreamImmediateFINs(t *testing.T) {
 	mockSender := NewMockStreamSender(mockCtrl)
 	str := newReceiveStream(42, mockSender, mockFC)
 	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(0), true, gomock.Any())
-	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(0))
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Fin: true}, time.Now()))
 	mockSender.EXPECT().onStreamCompleted(protocol.StreamID(42))
 	n, err := (&readerWithTimeout{Reader: str, Timeout: time.Second}).Read(make([]byte, 4))

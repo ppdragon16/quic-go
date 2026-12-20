@@ -72,6 +72,9 @@ func (s *baseCryptoStream) Finish() error {
 		}
 	}
 	s.finished = true
+	s.writeBuf = nil
+	s.queue.Release()
+	s.queue.queue.buf = nil
 	return nil
 }
 
@@ -93,6 +96,9 @@ func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Crypt
 	}
 	f.Data = s.writeBuf[:n]
 	s.writeBuf = s.writeBuf[n:]
+	if len(s.writeBuf) == 0 {
+		s.writeBuf = nil
+	}
 	s.writeOffset += n
 	return f
 }

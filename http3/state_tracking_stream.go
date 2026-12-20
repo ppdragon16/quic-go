@@ -59,7 +59,9 @@ func (s *stateTrackingStream) closeSend(e error) {
 	// clear the stream the first time both the send
 	// and receive are finished
 	if s.sendErr == nil {
-		s.setter.SetSendError(e)
+		if s.setter != nil {
+			s.setter.SetSendError(e)
+		}
 		s.sendErr = e
 		if s.recvErr != nil {
 			s.clearer.clearStream(s.StreamID())
@@ -74,7 +76,9 @@ func (s *stateTrackingStream) closeReceive(e error) {
 	// clear the stream the first time both the send
 	// and receive are finished
 	if s.recvErr == nil {
-		s.setter.SetReceiveError(e)
+		if s.setter != nil {
+			s.setter.SetReceiveError(e)
+		}
 		s.recvErr = e
 		if s.sendErr != nil {
 			s.clearer.clearStream(s.StreamID())

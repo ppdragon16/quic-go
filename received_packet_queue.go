@@ -1,0 +1,106 @@
+package quic
+
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/daeuniverse/quic-go/internal/protocol"
+)
+
+const (
+	initReceivedPacketsCap = 16
+	maxReceivedPacketsCap  = protocol.MaxConnUnprocessedPackets
+)
+
+// receivedPacketQueue is a bounded, dynamically growing power-of-2 ring buffer
+// of receivedPackets paired with a 1-buffered wakeup channel. It starts nil
+// and allocates 16 slots (~1.8 KiB) on the first packet, growing up to
+// MaxConnUnprocessedPackets (256 slots, ~28.7 KiB) only under burst.
+type receivedPacketQueue struct {
+	mu      sync.Mutex
+	buf     []receivedPacket
+	head    int
+	count   int
+	lenAtom atomic.Int32
+	notify  chan struct{}
+}
+
+func (q *receivedPacketQueue) init() {
+	q.notify = make(chan struct{}, 1)
+}
+
+func (q *receivedPacketQueue) Len() int {
+	return int(q.lenAtom.Load())
+}
+
+func (q *receivedPacketQueue) Chan() <-chan struct{} {
+	return q.notify
+}
+
+func (q *receivedPacketQueue) Signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *receivedPacketQueue) Push(p receivedPacket) bool {
+	q.mu.Lock()
+	if q.count >= maxReceivedPacketsCap {
+		q.mu.Unlock()
+		return false
+	}
+	if q.count == len(q.buf) {
+		newCap := initReceivedPacketsCap
+		if len(q.buf) > 0 {
+			newCap = min(len(q.buf)*2, maxReceivedPacketsCap)
+		}
+		newBuf := make([]receivedPacket, newCap)
+		if q.count > 0 {
+			firstPart := len(q.buf) - q.head
+			copy(newBuf, q.buf[q.head:])
+			copy(newBuf[firstPart:], q.buf[:q.head])
+		}
+		q.buf = newBuf
+		q.head = 0
+	}
+	q.buf[(q.head+q.count)&(len(q.buf)-1)] = p
+	q.count++
+	wasEmpty := q.count == 1
+	q.lenAtom.Store(int32(q.count))
+	q.mu.Unlock()
+	if wasEmpty {
+		q.Signal()
+	}
+	return true
+}
+
+func (q *receivedPacketQueue) Pop() (receivedPacket, bool) {
+	q.mu.Lock()
+	if q.count == 0 {
+		q.mu.Unlock()
+		return receivedPacket{}, false
+	}
+	p := q.buf[q.head]
+	q.buf[q.head] = receivedPacket{}
+	q.head = (q.head + 1) & (len(q.buf) - 1)
+	q.count--
+	q.lenAtom.Store(int32(q.count))
+	q.mu.Unlock()
+	return p, true
+}
+
+func (q *receivedPacketQueue) Drain(release func(receivedPacket)) {
+	q.mu.Lock()
+	for q.count > 0 {
+		p := q.buf[q.head]
+		q.buf[q.head] = receivedPacket{}
+		q.head = (q.head + 1) & (len(q.buf) - 1)
+		q.count--
+		release(p)
+	}
+	q.lenAtom.Store(0)
+	q.buf = nil
+	q.head = 0
+	q.mu.Unlock()
+}

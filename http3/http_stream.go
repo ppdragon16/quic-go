@@ -40,10 +40,13 @@ type RequestStream interface {
 	ReadResponse() (*http.Response, error)
 }
 
+const maxCoalesceDataFrameSize = 1024
+
 type stream struct {
 	quic.Stream
 	conn *connection
 
+	fp  frameParser
 	buf []byte // used as a temporary buffer when writing the HTTP/3 frame headers
 
 	bytesRemainingInFrame uint64
@@ -60,6 +63,7 @@ func newStream(str quic.Stream, conn *connection, datagrams *datagrammer, parseT
 	return &stream{
 		Stream:       str,
 		conn:         conn,
+		fp:           frameParser{r: str, conn: conn},
 		buf:          make([]byte, 16),
 		datagrams:    datagrams,
 		parseTrailer: parseTrailer,
@@ -67,14 +71,14 @@ func newStream(str quic.Stream, conn *connection, datagrams *datagrammer, parseT
 }
 
 func (s *stream) Read(b []byte) (int, error) {
-	fp := &frameParser{
-		r:    s.Stream,
-		conn: s.conn,
-	}
 	if s.bytesRemainingInFrame == 0 {
+		if s.fp.r == nil {
+			s.fp.r = s.Stream
+			s.fp.conn = s.conn
+		}
 	parseLoop:
 		for {
-			frame, err := fp.ParseNext()
+			frame, err := s.fp.ParseNext()
 			if err != nil {
 				return 0, err
 			}
@@ -121,6 +125,15 @@ func (s *stream) hasMoreData() bool {
 func (s *stream) Write(b []byte) (int, error) {
 	s.buf = s.buf[:0]
 	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
+	hdrLen := len(s.buf)
+	if len(b) <= maxCoalesceDataFrameSize {
+		s.buf = append(s.buf, b...)
+		n, err := s.Stream.Write(s.buf)
+		if n <= hdrLen {
+			return 0, err
+		}
+		return n - hdrLen, err
+	}
 	if _, err := s.Stream.Write(s.buf); err != nil {
 		return 0, err
 	}
@@ -280,6 +293,9 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 }
 
 func (s *stream) SendDatagram(b []byte) error {
+	if s.datagrams == nil {
+		return errors.New("http3: datagram support disabled")
+	}
 	// TODO: reject if datagrams are not negotiated (yet)
 	return s.datagrams.Send(b)
 }
@@ -294,6 +310,9 @@ func (s *stream) ReleaseDatagram(data []byte) {
 }
 
 func (s *stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	if s.datagrams == nil {
+		return nil, errors.New("http3: datagram support disabled")
+	}
 	// TODO: reject if datagrams are not negotiated (yet)
 	return s.datagrams.Receive(ctx)
 }

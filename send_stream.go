@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/ackhandler"
@@ -73,7 +74,8 @@ type sendStream struct {
 	nextFrame      *wire.StreamFrame
 
 	writeChan     chan struct{}
-	writeOnce     chan struct{}
+	writeMu       sync.Mutex  // protects against concurrent use of Write
+	writeWaiting  atomic.Bool // set before blocking on writeChan; signalWrite is a no-op when false
 	deadline      time.Time
 	deadlineTimer *utils.Timer // lazily allocated, reused across Write calls
 
@@ -99,7 +101,6 @@ func newSendStream(
 		urgency:        defaultUrgency,
 		incremental:    true,
 		writeChan:      make(chan struct{}, 1),
-		writeOnce:      make(chan struct{}, 1), // cap: 1, to protect against concurrent use of Write
 	}
 	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
 	return s
@@ -142,8 +143,8 @@ func (s *sendStream) Write(p []byte) (int, error) {
 	// Concurrent use of Write is not permitted (and doesn't make any sense),
 	// but sometimes people do it anyway.
 	// Make sure that we only execute one call at any given time to avoid hard to debug failures.
-	s.writeOnce <- struct{}{}
-	defer func() { <-s.writeOnce }()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	isNewlyCompleted, n, err := s.write(p)
 	if isNewlyCompleted {
@@ -198,11 +199,15 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 			} else {
 				prevLen := len(s.nextFrame.Data)
 				newLen := prevLen + len(s.dataForWriting)
-				newData := quicpool.GetBuffer(newLen)
-				copy(newData, s.nextFrame.Data)
-				copy(newData[prevLen:], s.dataForWriting)
-				quicpool.PutBuffer(s.nextFrame.Data)
-				s.nextFrame.Data = newData
+				if cap(s.nextFrame.Data) >= newLen {
+					s.nextFrame.Data = append(s.nextFrame.Data, s.dataForWriting...)
+				} else {
+					newData := quicpool.GetBuffer(newLen)
+					copy(newData, s.nextFrame.Data)
+					copy(newData[prevLen:], s.dataForWriting)
+					quicpool.PutBuffer(s.nextFrame.Data)
+					s.nextFrame.Data = newData
+				}
 			}
 			s.dataForWriting = nil
 			bytesWritten = len(p)
@@ -223,6 +228,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 				}
 				s.deadlineTimer.Reset(deadline)
 			}
+			s.writeWaiting.Store(true)
 		}
 
 		s.mutex.Unlock()
@@ -244,6 +250,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 				s.deadlineTimer.SetRead()
 			}
 		}
+		s.writeWaiting.Store(false)
 		s.mutex.Lock()
 	}
 
@@ -617,8 +624,13 @@ func (s *sendStream) releaseOwnedBuffers() {
 	s.retransmissionQueue = nil
 }
 
-// signalWrite performs a non-blocking send on the writeChan
+// signalWrite performs a non-blocking send on the writeChan.
+// It only touches the channel if a writer is actually blocked (writeWaiting set),
+// avoiding per-frame channel lock/unlock in the hot path.
 func (s *sendStream) signalWrite() {
+	if !s.writeWaiting.Load() {
+		return
+	}
 	select {
 	case s.writeChan <- struct{}{}:
 	default:

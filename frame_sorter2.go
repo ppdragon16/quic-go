@@ -32,38 +32,90 @@ func (e *frameEntry) offsetEnd() protocol.ByteCount {
 // frameChunk is a node in a doubly-linked list, storing up to frameChunkSize entries
 // sorted by offset. Entries may or may not be contiguous in byte space
 // (gaps are possible both within and between chunks).
+// headIdx tracks the starting slot of logical index 0 so Pop() from the front
+// is O(1) without shifting the remaining entries.
 type frameChunk struct {
 	entries    [frameChunkSize]frameEntry
-	len        int // number of valid entries (1 to frameChunkSize)
+	headIdx    int // index of logical entry 0 in entries (0 <= headIdx < frameChunkSize)
+	len        int // number of valid entries (headIdx + len <= frameChunkSize)
 	next, prev *frameChunk
 }
 
 // entry returns a pointer to the i-th logical entry (0 ≤ i < c.len).
-func (c *frameChunk) entry(i int) *frameEntry { return &c.entries[i] }
+func (c *frameChunk) entry(i int) *frameEntry { return &c.entries[c.headIdx+i] }
 
 // first returns a pointer to the first entry in the chunk.
-func (c *frameChunk) first() *frameEntry { return &c.entries[0] }
+func (c *frameChunk) first() *frameEntry { return &c.entries[c.headIdx] }
 
 // last returns a pointer to the last entry in the chunk.
-func (c *frameChunk) last() *frameEntry { return &c.entries[c.len-1] }
+func (c *frameChunk) last() *frameEntry { return &c.entries[c.headIdx+c.len-1] }
 
-// remove removes the entry at idx by shifting subsequent entries left.
+// compact shifts valid entries to start at index 0 so trailing slots become available.
+func (c *frameChunk) compact() {
+	if c.headIdx == 0 {
+		return
+	}
+	end := c.headIdx + c.len
+	copy(c.entries[:], c.entries[c.headIdx:end])
+	clear(c.entries[c.len:end])
+	c.headIdx = 0
+}
+
+// popFront removes and returns the first entry in O(1).
+func (c *frameChunk) popFront() frameEntry {
+	e := c.entries[c.headIdx]
+	c.entries[c.headIdx] = frameEntry{}
+	c.headIdx++
+	c.len--
+	if c.len == 0 {
+		c.headIdx = 0
+	}
+	return e
+}
+
+// remove removes the entry at idx. Removing idx 0 is O(1) via headIdx.
 // Returns true if the chunk is now empty.
 func (c *frameChunk) remove(idx int) bool {
-	if e := c.entry(idx); e.frame != nil {
+	if idx == 0 {
+		if e := &c.entries[c.headIdx]; e.frame != nil {
+			e.frame.PutBack()
+		}
+		c.entries[c.headIdx] = frameEntry{}
+		c.headIdx++
+		c.len--
+		if c.len == 0 {
+			c.headIdx = 0
+			return true
+		}
+		return false
+	}
+	phys := c.headIdx + idx
+	if e := &c.entries[phys]; e.frame != nil {
 		e.frame.PutBack()
 	}
-	copy(c.entries[idx:], c.entries[idx+1:c.len])
+	end := c.headIdx + c.len
+	copy(c.entries[phys:], c.entries[phys+1:end])
+	c.entries[end-1] = frameEntry{}
 	c.len--
-	*c.entry(c.len) = frameEntry{}
 	return c.len == 0
 }
 
 // insert inserts an entry at idx, shifting subsequent entries right.
 // The caller must ensure the chunk is not full (len < frameChunkSize).
 func (c *frameChunk) insert(idx int, entry frameEntry) {
-	copy(c.entries[idx+1:], c.entries[idx:c.len])
-	*c.entry(idx) = entry
+	if idx == 0 && c.headIdx > 0 {
+		c.headIdx--
+		c.entries[c.headIdx] = entry
+		c.len++
+		return
+	}
+	if c.headIdx+c.len == frameChunkSize {
+		c.compact()
+	}
+	phys := c.headIdx + idx
+	end := c.headIdx + c.len
+	copy(c.entries[phys+1:], c.entries[phys:end])
+	c.entries[phys] = entry
 	c.len++
 }
 
@@ -87,9 +139,8 @@ func allocChunk() *frameChunk {
 
 func freeChunk(c *frameChunk) {
 	// Clear entry data references to allow GC of underlying byte slices.
-	for i := 0; i < c.len; i++ {
-		*c.entry(i) = frameEntry{}
-	}
+	clear(c.entries[c.headIdx : c.headIdx+c.len])
+	c.headIdx = 0
 	c.len = 0
 	c.next = nil
 	c.prev = nil
@@ -118,7 +169,7 @@ func (q *fastQueue) push(data []byte, offset protocol.ByteCount, frame *wire.Str
 	if q.len == cap(q.buf) {
 		q.grow()
 	}
-	q.buf[(q.write+q.len)%cap(q.buf)] = frameEntry{offset: offset, Data: data, frame: frame}
+	q.buf[(q.write+q.len)&(cap(q.buf)-1)] = frameEntry{offset: offset, Data: data, frame: frame}
 	q.len++
 	q.end = offset + protocol.ByteCount(len(data))
 }
@@ -127,8 +178,9 @@ func (q *fastQueue) push(data []byte, offset protocol.ByteCount, frame *wire.Str
 // linearizing the wrapped entries so write becomes 0.
 func (q *fastQueue) grow() {
 	newBuf := make([]frameEntry, min(max(cap(q.buf)*2, seqBufInitial), seqBufCap))
+	mask := cap(q.buf) - 1
 	for i := 0; i < q.len; i++ {
-		newBuf[i] = q.buf[(q.write+i)%cap(q.buf)]
+		newBuf[i] = q.buf[(q.write+i)&mask]
 	}
 	q.buf = newBuf
 	q.write = 0
@@ -146,7 +198,7 @@ func (q *fastQueue) pop(readPos protocol.ByteCount) (frameEntry, bool) {
 	// Clear the slot so no stale Data/frame reference outlives the returned
 	// entry (which transfers ownership of the pooled buffer to the caller).
 	q.buf[q.write] = frameEntry{}
-	q.write = (q.write + 1) % cap(q.buf)
+	q.write = (q.write + 1) & (cap(q.buf) - 1)
 	q.len--
 	if q.len == 0 {
 		q.write = 0
@@ -158,8 +210,12 @@ func (q *fastQueue) pop(readPos protocol.ByteCount) (frameEntry, bool) {
 // drain calls fn on every queued entry and empties the queue. It is used by
 // Release to return the pooled data buffers of buffered frames.
 func (q *fastQueue) drain(fn func(frameEntry)) {
+	if q.len == 0 {
+		return
+	}
+	mask := cap(q.buf) - 1
 	for i := 0; i < q.len; i++ {
-		idx := (q.write + i) % cap(q.buf)
+		idx := (q.write + i) & mask
 		e := q.buf[idx]
 		q.buf[idx] = frameEntry{} // drop the stale reference before fn releases the buffer
 		fn(e)
@@ -174,11 +230,12 @@ func (q *fastQueue) drainTo(head *frameChunk) *frameChunk {
 	if q.len == 0 {
 		return head
 	}
+	mask := cap(q.buf) - 1
 	var tail *frameChunk
 	for q.len > 0 {
 		e := q.buf[q.write]
 		q.buf[q.write] = frameEntry{} // drop stale frame/Data reference
-		q.write = (q.write + 1) % cap(q.buf)
+		q.write = (q.write + 1) & mask
 		q.len--
 		if tail == nil || tail.len == frameChunkSize {
 			c := allocChunk()
@@ -552,9 +609,13 @@ func (s *frameSorter2) unlinkChunk(c *frameChunk) {
 // accumulating sparse chunks after many remove/merge/pop operations.
 func (s *frameSorter2) tryMergeWithNext(c *frameChunk) {
 	for c != nil && c.next != nil && c.len+c.next.len <= frameChunkSize {
-		copy(c.entries[c.len:], c.next.entries[:c.next.len])
-		c.len += c.next.len
-		s.unlinkChunk(c.next)
+		next := c.next
+		if c.headIdx+c.len+next.len > frameChunkSize {
+			c.compact()
+		}
+		copy(c.entries[c.headIdx+c.len:], next.entries[next.headIdx:next.headIdx+next.len])
+		c.len += next.len
+		s.unlinkChunk(next)
 	}
 }
 
@@ -615,14 +676,8 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 		return s.readPos, nil, nil
 	}
 	offset := s.readPos
-	// Capture values before the shift (copy will overwrite entries[0])
-	entryData := s.head.first().Data
-	entryFrame := s.head.first().frame
-	s.readPos += protocol.ByteCount(len(entryData))
-
-	copy(s.head.entries[:], s.head.entries[1:s.head.len])
-	s.head.len--
-	*s.head.entry(s.head.len) = frameEntry{}
+	e := s.head.popFront()
+	s.readPos += protocol.ByteCount(len(e.Data))
 	if s.head.len == 0 {
 		old := s.head
 		s.head = s.head.next
@@ -635,7 +690,7 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 	} else {
 		s.tryMergeWithNext(s.head)
 	}
-	return offset, entryData, entryFrame
+	return offset, e.Data, e.frame
 }
 
 // Release drops every buffered entry and returns each frame's pooled data

@@ -14,6 +14,7 @@ import (
 
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/internal/protocol"
+	quicpool "github.com/daeuniverse/quic-go/pool"
 	"github.com/daeuniverse/quic-go/quicvarint"
 
 	"github.com/quic-go/qpack"
@@ -113,11 +114,16 @@ func (c *connection) openRequestStream(
 	if err != nil {
 		return nil, err
 	}
-	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+	var datagrams *datagrammer
+	var setter errorSetter
+	if c.enableDatagrams {
+		datagrams = newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+		setter = datagrams
+	}
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = datagrams
 	c.streamMx.Unlock()
-	qstr := newStateTrackingStream(str, c, datagrams)
+	qstr := newStateTrackingStream(str, c, setter)
 	rsp := &http.Response{}
 	hstr := newStream(qstr, c, datagrams, func(r io.Reader, l uint64) error {
 		hdr, err := c.decodeTrailers(r, l, maxHeaderBytes)
@@ -148,7 +154,12 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 	if err != nil {
 		return nil, nil, err
 	}
-	datagrams := newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+	var datagrams *datagrammer
+	var setter errorSetter
+	if c.enableDatagrams {
+		datagrams = newDatagrammer(func(b []byte) error { return c.sendDatagram(str.StreamID(), b) }, c.ReleaseDatagram)
+		setter = datagrams
+	}
 	if c.perspective == protocol.PerspectiveServer {
 		strID := str.StreamID()
 		c.streamMx.Lock()
@@ -159,7 +170,7 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 			}
 		}
 		c.streamMx.Unlock()
-		str = newStateTrackingStream(str, c, datagrams)
+		str = newStateTrackingStream(str, c, setter)
 	}
 	return str, datagrams, nil
 }
@@ -281,12 +292,23 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 	}
 }
 
+type prefixDatagramSender interface {
+	SendDatagramWithPrefix(prefix, payload []byte) error
+}
+
 func (c *connection) sendDatagram(streamID protocol.StreamID, b []byte) error {
-	// TODO: this creates a lot of garbage and an additional copy
-	data := make([]byte, 0, len(b)+8)
-	data = quicvarint.Append(data, uint64(streamID/4))
+	if s, ok := c.Connection.(prefixDatagramSender); ok {
+		var prefixBuf [8]byte
+		prefix := quicvarint.Append(prefixBuf[:0], uint64(streamID/4))
+		return s.SendDatagramWithPrefix(prefix, b)
+	}
+	prefixLen := quicvarint.Len(uint64(streamID / 4))
+	buf := quicpool.GetBuffer(prefixLen + len(b))
+	data := quicvarint.Append(buf[:0], uint64(streamID/4))
 	data = append(data, b...)
-	return c.Connection.SendDatagram(data)
+	err := c.Connection.SendDatagram(data)
+	quicpool.PutBuffer(buf)
+	return err
 }
 
 func (c *connection) ReleaseDatagram(data []byte) {
@@ -313,10 +335,10 @@ func (c *connection) receiveDatagrams() error {
 		streamID := protocol.StreamID(4 * quarterStreamID)
 		c.streamMx.Lock()
 		dg, ok := c.streams[streamID]
-		if !ok {
-			// The stream is not registered (yet): the datagram cannot be
-			// routed, but dropping the receive loop would silently kill
-			// datagram delivery for every other stream on this connection.
+		if !ok || dg == nil {
+			// The stream is not registered (yet) or datagrams are disabled:
+			// the datagram cannot be routed, but dropping the receive loop
+			// would silently kill datagram delivery for every other stream.
 			c.streamMx.Unlock()
 			c.Connection.ReleaseDatagram(b)
 			continue

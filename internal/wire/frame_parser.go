@@ -59,10 +59,8 @@ type FrameParser struct {
 	retireConnectionIDFrame RetireConnectionIDFrame
 	pathChallengeFrame      PathChallengeFrame
 	pathResponseFrame       PathResponseFrame
-	cryptoFrame             CryptoFrame
-	// datagramFrame: removed pre-allocated field — parseDatagramFrame now
-	// returns a pooled frame (GetDatagramFrame) instead of filling a
-	// parser-owned struct. Data buffers are managed via GetBuffer/PutBuffer.
+	cryptoFrame          CryptoFrame
+	datagramFrame        DatagramFrame
 	connectionCloseFrame ConnectionCloseFrame
 }
 
@@ -176,7 +174,8 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 			frame = &p.handshakeDoneFrame
 		case 0x30, 0x31:
 			if p.supportsDatagrams {
-				frame, l, err = parseDatagramFrame(b, typ, v)
+				l, err = parseDatagramFrame(&p.datagramFrame, b, typ, v)
+				frame = &p.datagramFrame
 				break
 			}
 			fallthrough
@@ -188,11 +187,8 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 		return nil, 0, err
 	}
 	if !p.isAllowedAtEncLevel(frame, encLevel) {
-		switch f := frame.(type) {
-		case *StreamFrame:
+		if f, ok := frame.(*StreamFrame); ok {
 			f.PutBack()
-		case *DatagramFrame:
-			PutDatagramFrame(f)
 		}
 		return nil, l, fmt.Errorf("%s not allowed at encryption level %s", reflect.TypeOf(frame).Elem().Name(), encLevel)
 	}

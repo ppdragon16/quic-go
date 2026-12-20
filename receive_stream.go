@@ -30,7 +30,7 @@ type receiveStream struct {
 
 	sender streamSender
 
-	frameQueue  *frameSorter2
+	frameQueue  frameSorter2
 	finalOffset protocol.ByteCount
 
 	currentFrame       []byte
@@ -51,8 +51,8 @@ type receiveStream struct {
 	closeForShutdownErr error
 
 	readChan      chan struct{}
-	readOnce      chan struct{} // cap: 1, to protect against concurrent use of Read
-	readWaiting   atomic.Bool   // set before blocking on readChan; signalRead is a no-op when false
+	readMu        sync.Mutex  // protects against concurrent use of Read
+	readWaiting   atomic.Bool // set before blocking on readChan; signalRead is a no-op when false
 	deadline      time.Time
 	deadlineTimer *utils.Timer // lazily allocated, reused across Read calls
 
@@ -74,9 +74,8 @@ func newReceiveStream(
 		streamID:       streamID,
 		sender:         sender,
 		flowController: flowController,
-		frameQueue:     newFrameSorter2(),
+		frameQueue:     frameSorter2{gapCount: 1},
 		readChan:       make(chan struct{}, 1),
-		readOnce:       make(chan struct{}, 1),
 		finalOffset:    protocol.MaxByteCount,
 	}
 }
@@ -90,8 +89,8 @@ func (s *receiveStream) Read(p []byte) (int, error) {
 	// Concurrent use of Read is not permitted (and doesn't make any sense),
 	// but sometimes people do it anyway.
 	// Make sure that we only execute one call at any given time to avoid hard to debug failures.
-	s.readOnce <- struct{}{}
-	defer func() { <-s.readOnce }()
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
 
 	s.mutex.Lock()
 	queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err := s.readImpl(p)
@@ -145,27 +144,31 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 	}
 
 	var bytesRead int
+	var retErr error
 	for bytesRead < len(p) {
 		if s.currentFrame == nil || s.readPosInFrame >= len(s.currentFrame) {
 			s.dequeueNextFrame()
 		}
 		if s.currentFrame == nil && bytesRead > 0 {
-			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
+			retErr = s.closeForShutdownErr
+			break
 		}
 
 		for {
 			// Stop waiting on errors
 			if s.closeForShutdownErr != nil {
-				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
+				retErr = s.closeForShutdownErr
+				goto done
 			}
 			if s.cancelledRemotely || s.cancelledLocally {
 				s.errorRead = true
-				return hasStreamWindowUpdate, hasConnWindowUpdate, 0, s.cancelErr
+				return false, false, 0, s.cancelErr
 			}
 
 			deadline := s.deadline
 			if !deadline.IsZero() && !time.Now().Before(deadline) {
-				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, errDeadline
+				retErr = errDeadline
+				goto done
 			}
 
 			if s.currentFrame != nil || s.currentFrameIsLast {
@@ -199,28 +202,17 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		}
 
 		if bytesRead > len(p) {
-			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, fmt.Errorf("BUG: bytesRead (%d) > len(p) (%d) in stream.Read", bytesRead, len(p))
+			retErr = fmt.Errorf("BUG: bytesRead (%d) > len(p) (%d) in stream.Read", bytesRead, len(p))
+			break
 		}
 		if s.readPosInFrame > len(s.currentFrame) {
-			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, fmt.Errorf("BUG: readPosInFrame (%d) > frame.DataLen (%d) in stream.Read", s.readPosInFrame, len(s.currentFrame))
+			retErr = fmt.Errorf("BUG: readPosInFrame (%d) > frame.DataLen (%d) in stream.Read", s.readPosInFrame, len(s.currentFrame))
+			break
 		}
 
 		m := copy(p[bytesRead:], s.currentFrame[s.readPosInFrame:])
 		s.readPosInFrame += m
 		bytesRead += m
-
-		// when a RESET_STREAM was received, the flow controller was already
-		// informed about the final byteOffset for this stream
-		if !s.cancelledRemotely {
-			hasStream, hasConn := s.flowController.AddBytesRead(protocol.ByteCount(m))
-			if hasStream {
-				s.queuedMaxStreamData = true
-				hasStreamWindowUpdate = true
-			}
-			if hasConn {
-				hasConnWindowUpdate = true
-			}
-		}
 
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
 			s.currentFrame = nil
@@ -229,10 +221,27 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 				s.currentFrameFrame = nil
 			}
 			s.errorRead = true
-			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, io.EOF
+			retErr = io.EOF
+			break
 		}
 	}
-	return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
+
+done:
+	// Hoist flow-control accounting out of the per-frame loop so a multi-frame
+	// Read updates stream + connection flow controllers once instead of once
+	// per frame. When a RESET_STREAM was received, the flow controller was
+	// already informed about the final byteOffset for this stream.
+	if bytesRead > 0 && !s.cancelledRemotely {
+		hasStream, hasConn := s.flowController.AddBytesRead(protocol.ByteCount(bytesRead))
+		if hasStream {
+			s.queuedMaxStreamData = true
+			hasStreamWindowUpdate = true
+		}
+		if hasConn {
+			hasConnWindowUpdate = true
+		}
+	}
+	return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, retErr
 }
 
 func (s *receiveStream) dequeueNextFrame() {

@@ -490,15 +490,62 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 // PackAckOnlyPacket packs a packet containing only an ACK in the application data packet number space.
 // It should be called after the handshake is confirmed.
 func (p *packetPacker) PackAckOnlyPacket(maxSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+	sealer, err := p.cryptoSetup.Get1RTTSealer()
+	if err != nil {
+		return shortHeaderPacket{}, nil, err
+	}
+	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
+	connID := p.getDestConnID()
+	hdrLen := wire.ShortHeaderLen(connID, pnLen)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxSize, true, true, now, v)
+	if pl.length == 0 {
+		return shortHeaderPacket{}, nil, errNothingToPack
+	}
 	buf := getPacketBuffer()
-	packet, err := p.appendPacket(buf, true, maxSize, now, v)
-	return packet, buf, err
+	packet, err := p.appendShortHeaderPacket(buf, connID, pn, pnLen, sealer.KeyPhase(), pl, 0, maxSize, sealer, false, v)
+	if err != nil {
+		buf.Release()
+		return shortHeaderPacket{}, nil, err
+	}
+	return packet, buf, nil
 }
 
 // AppendPacket packs a packet in the application data packet number space.
 // It should be called after the handshake is confirmed.
 func (p *packetPacker) AppendPacket(buf *packetBuffer, maxSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, error) {
 	return p.appendPacket(buf, false, maxSize, now, v)
+}
+
+// appendPacketLazy composes the next 1-RTT packet and acquires a packetBuffer
+// (large or normal) only if buf is nil and there is actually a payload to pack.
+func (p *packetPacker) appendPacketLazy(
+	buf *packetBuffer,
+	large bool,
+	maxPacketSize protocol.ByteCount,
+	now time.Time,
+	v protocol.Version,
+) (shortHeaderPacket, *packetBuffer, error) {
+	sealer, err := p.cryptoSetup.Get1RTTSealer()
+	if err != nil {
+		return shortHeaderPacket{}, buf, err
+	}
+	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
+	connID := p.getDestConnID()
+	hdrLen := wire.ShortHeaderLen(connID, pnLen)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, now, v)
+	if pl.length == 0 {
+		return shortHeaderPacket{}, buf, errNothingToPack
+	}
+	if buf == nil {
+		if large {
+			buf = getLargePacketBuffer()
+		} else {
+			buf = getPacketBuffer()
+		}
+	}
+	kp := sealer.KeyPhase()
+	pkt, err := p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
+	return pkt, buf, err
 }
 
 func (p *packetPacker) appendPacket(
@@ -753,12 +800,8 @@ func (p *packetPacker) composeNextPacket(
 	if hasData {
 		var lengthAdded protocol.ByteCount
 		startLen := len(pl.frames)
-		if cap(pl.streamFrames) == 0 {
-			pl.streamFrames = ackhandler.GetStreamFrames()
-		}
-		if pl.frames == nil {
-			pl.frames = ackhandler.GetFrames()
-		}
+		// pl.frames and pl.streamFrames are acquired lazily inside framer.Append
+		// only when frames of the respective kind are actually added.
 		pl.frames, pl.streamFrames, lengthAdded = p.framer.Append(pl.frames, pl.streamFrames, maxFrameSize-pl.length, now, v)
 		pl.length += lengthAdded
 		// add handlers for the control frames that were added

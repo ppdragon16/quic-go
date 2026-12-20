@@ -4,7 +4,6 @@ import (
 	"io"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	quicpool "github.com/daeuniverse/quic-go/pool"
 	"github.com/daeuniverse/quic-go/quicvarint"
 )
 
@@ -34,9 +33,11 @@ type DatagramFrame struct {
 	putBack bool
 }
 
-func parseDatagramFrame(b []byte, typ uint64, _ protocol.Version) (*DatagramFrame, int, error) {
+// parseDatagramFrame parses a DATAGRAM frame into the caller-provided struct f.
+// f.Data aliases the input slice b (zero copy); callers must consume or copy it
+// before the underlying packet buffer is recycled or the parser is reused.
+func parseDatagramFrame(f *DatagramFrame, b []byte, typ uint64, _ protocol.Version) (int, error) {
 	startLen := len(b)
-	f := GetDatagramFrame()
 	f.DataLenPresent = typ&0x1 > 0
 
 	var length uint64
@@ -45,22 +46,21 @@ func parseDatagramFrame(b []byte, typ uint64, _ protocol.Version) (*DatagramFram
 		var l int
 		length, l, err = quicvarint.Parse(b)
 		if err != nil {
-			PutDatagramFrame(f)
-			return nil, 0, replaceUnexpectedEOF(err)
+			return 0, replaceUnexpectedEOF(err)
 		}
 		b = b[l:]
 		if length > uint64(len(b)) {
-			PutDatagramFrame(f)
-			return nil, 0, io.EOF
+			return 0, io.EOF
 		}
 	} else {
 		length = uint64(len(b))
 	}
 	if length > 0 {
-		f.Data = quicpool.GetBuffer(int(length))
-		copy(f.Data, b)
+		f.Data = b[:length]
+	} else {
+		f.Data = nil
 	}
-	return f, startLen - len(b) + int(length), nil
+	return startLen - len(b) + int(length), nil
 }
 
 func (f *DatagramFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {

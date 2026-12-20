@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -120,13 +121,16 @@ func (p *datagramBufPoolT) Put(b []byte) {
 }
 
 type datagramQueue struct {
-	sendMx    sync.Mutex
-	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent      chan struct{} // used to notify Add that a datagram was dequeued
+	sendMx      sync.Mutex
+	sendQueue   ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sendLen     atomic.Int32 // fast-path mirror of sendQueue.Len() for lock-free Peek()
+	sendWaiters atomic.Int32 // number of Add goroutines blocked on sent
+	sent        chan struct{} // used to notify Add that a datagram was dequeued
 
-	rcvMx    sync.Mutex
-	rcvQueue ringbuffer.RingBuffer[[]byte]
-	rcvd     chan struct{} // used to notify Receive that a new datagram was received
+	rcvMx      sync.Mutex
+	rcvQueue   ringbuffer.RingBuffer[[]byte]
+	rcvWaiters atomic.Int32 // number of Receive goroutines blocked on rcvd
+	rcvd       chan struct{} // used to notify Receive that a new datagram was received
 
 	closeErr error
 	closed   chan struct{}
@@ -143,15 +147,9 @@ func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 		sent:    make(chan struct{}, 1),
 		closed:  make(chan struct{}),
 		logger:  logger,
-		sendQueue: func() ringbuffer.RingBuffer[*wire.DatagramFrame] {
-			var rb ringbuffer.RingBuffer[*wire.DatagramFrame]
-			rb.Init(initDatagramSendQueueLen)
-			return rb
-		}(),
-		// The receive ring is allocated by HandleDatagramFrame on the first
-		// datagram: a proxy's connections mostly carry streams and never
-		// receive a DATAGRAM frame, and the ring costs initDatagramRcvQueueLen
-		// slice headers per connection for storage they never use.
+		// Both sendQueue and rcvQueue are allocated lazily on first use:
+		// connections that never send/receive DATAGRAM frames pay zero ring
+		// backing memory.
 	}
 	return q
 }
@@ -188,8 +186,12 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 			return h.closeErr
 		default:
 		}
+		if h.sendQueue.Cap() == 0 {
+			h.sendQueue.Init(initDatagramSendQueueLen)
+		}
 		if h.sendQueue.Len() < h.sendQueue.Cap() {
 			h.sendQueue.PushBack(f)
+			h.sendLen.Store(int32(h.sendQueue.Len()))
 			h.sendMx.Unlock()
 			h.hasData()
 			return nil
@@ -204,6 +206,7 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		case <-h.sent: // drain the queue so we don't loop immediately
 		default:
 		}
+		h.sendWaiters.Add(1)
 		h.sendMx.Unlock()
 
 		if deadline.IsZero() {
@@ -213,12 +216,15 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 
 		select {
 		case <-h.closed:
+			h.sendWaiters.Add(-1)
 			// Connection closed while blocked on a full queue; the frame was
 			// never packed, so nothing references it: return it to the pool.
 			wire.PutDatagramFrame(f)
 			return h.closeErr
 		case <-h.sent:
+			h.sendWaiters.Add(-1)
 		case <-timer.C:
+			h.sendWaiters.Add(-1)
 			// Queue stayed full with nothing dequeued for the whole timeout:
 			// the transport is stalled, not merely backpressured. Drop this
 			// datagram and surface a bounded error instead of parking forever.
@@ -233,6 +239,9 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 // Peek gets the next DATAGRAM frame for sending.
 // If actually sent out, Pop needs to be called before the next call to Peek.
 func (h *datagramQueue) Peek() *wire.DatagramFrame {
+	if h.sendLen.Load() == 0 {
+		return nil
+	}
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 	if h.sendQueue.Empty() {
@@ -243,11 +252,15 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
 
 func (h *datagramQueue) Pop() {
 	h.sendMx.Lock()
-	defer h.sendMx.Unlock()
 	_ = h.sendQueue.PopFront()
-	select {
-	case h.sent <- struct{}{}:
-	default:
+	h.sendLen.Store(int32(h.sendQueue.Len()))
+	notify := h.sendWaiters.Load() > 0
+	h.sendMx.Unlock()
+	if notify {
+		select {
+		case h.sent <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -255,20 +268,20 @@ func (h *datagramQueue) Pop() {
 // The receive queue starts at initDatagramRcvQueueLen entries and grows once
 // to maxDatagramRcvQueueLen on first overflow. Once the maximum is reached,
 // incoming datagrams are silently dropped.
+// HandleDatagramFrame does not retain f or f.Data; callers (such as FrameParser)
+// may reuse f immediately after it returns.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	payloadLen := len(f.Data)
 	buf := getDatagramBufPool().Get()
-	if cap(buf) < len(f.Data) {
+	if cap(buf) < payloadLen {
 		getDatagramBufPool().Put(buf)
-		buf = make([]byte, len(f.Data))
+		buf = make([]byte, payloadLen)
 	} else {
-		buf = buf[:len(f.Data)]
+		buf = buf[:payloadLen]
 	}
 	copy(buf, f.Data)
-	// Return the parsed frame to the pool: its payload has been copied into
-	// our own buffer, so the frame (and its Data) can be reused.
-	wire.PutDatagramFrame(f)
 	var queued bool
+	var notify bool
 	h.rcvMx.Lock()
 	if h.rcvQueue.Cap() == 0 {
 		// First datagram for this connection: allocate the receive ring at its
@@ -278,21 +291,21 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	if h.rcvQueue.Len() < h.rcvQueue.Cap() {
 		h.rcvQueue.PushBack(buf)
 		queued = true
-		select {
-		case h.rcvd <- struct{}{}:
-		default:
-		}
+		notify = h.rcvWaiters.Load() > 0
 	} else if h.rcvQueue.Cap() < maxDatagramRcvQueueLen {
 		// Queue at current capacity — one-time expansion.
 		h.rcvQueue.GrowTo(maxDatagramRcvQueueLen)
 		h.rcvQueue.PushBack(buf)
 		queued = true
+		notify = h.rcvWaiters.Load() > 0
+	}
+	h.rcvMx.Unlock()
+	if notify {
 		select {
 		case h.rcvd <- struct{}{}:
 		default:
 		}
 	}
-	h.rcvMx.Unlock()
 	if !queued {
 		// The queue is at its cap: the datagram is dropped, but the receive
 		// pool buffer must still be returned (ReleaseDatagram never runs for
@@ -329,13 +342,17 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 			h.rcvMx.Unlock()
 			return data, nil
 		}
+		h.rcvWaiters.Add(1)
 		h.rcvMx.Unlock()
 		select {
 		case <-h.rcvd:
+			h.rcvWaiters.Add(-1)
 			continue
 		case <-h.closed:
+			h.rcvWaiters.Add(-1)
 			return nil, h.closeErr
 		case <-ctx.Done():
+			h.rcvWaiters.Add(-1)
 			return nil, ctx.Err()
 		}
 	}
@@ -353,6 +370,7 @@ func (h *datagramQueue) CloseWithError(e error) {
 	for !h.sendQueue.Empty() {
 		wire.PutDatagramFrame(h.sendQueue.PopFront())
 	}
+	h.sendLen.Store(0)
 	h.sendMx.Unlock()
 	h.rcvMx.Lock()
 	for !h.rcvQueue.Empty() {

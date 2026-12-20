@@ -158,7 +158,7 @@ type connection struct {
 	oneRTTStream        *cryptoStream // only set for the server
 	cryptoStreamHandler cryptoStreamHandler
 
-	receivedPackets  chan receivedPacket
+	receivedPackets  receivedPacketQueue
 	sendingScheduled chan struct{}
 
 	closeOnce sync.Once
@@ -485,7 +485,7 @@ func (s *connection) preSetup() {
 		s.config.CapabilityCallback,
 	)
 	s.framer = newFramer(s.connFlowController)
-	s.receivedPackets = make(chan receivedPacket, protocol.MaxConnUnprocessedPackets)
+	s.receivedPackets.init()
 	s.closeChan = make(chan closeError, 1)
 	s.sendingScheduled = make(chan struct{}, 1)
 	s.handshakeCompleteChan = make(chan struct{})
@@ -526,18 +526,12 @@ func (s *connection) run() error {
 
 	defer func() {
 		// Drain queued packets that will never be processed.
-		for {
-			select {
-			case p, ok := <-s.receivedPackets:
-				if !ok {
-					return
-				}
+		s.receivedPackets.Drain(func(p receivedPacket) {
+			if p.buffer != nil {
 				p.buffer.Decrement()
 				p.buffer.MaybeRelease()
-			default:
-				return
 			}
-		}
+		})
 	}()
 
 	s.timer = *newTimer()
@@ -603,7 +597,11 @@ runLoop:
 				// We do all the interesting stuff after the switch statement, so
 				// nothing to see here.
 			case <-sendQueueAvailable:
-			case firstPacket := <-s.receivedPackets:
+			case <-s.receivedPackets.Chan():
+				firstPacket, ok := s.receivedPackets.Pop()
+				if !ok {
+					continue
+				}
 				wasProcessed := s.handlePacketImpl(firstPacket)
 				// Don't set timers and send packets if the packet made us close the connection.
 				select {
@@ -612,26 +610,29 @@ runLoop:
 				default:
 				}
 				if s.handshakeComplete {
-					// Now process all packets in the receivedPackets channel.
-					// Limit the number of packets to the length of the receivedPackets channel,
+					// Now process all packets in the receivedPackets queue.
+					// Limit the number of packets to the current queue length,
 					// so we eventually get a chance to send out an ACK when receiving a lot of packets.
-					numPackets := len(s.receivedPackets)
-				receiveLoop:
+					numPackets := s.receivedPackets.Len()
 					for i := 0; i < numPackets; i++ {
+						p, ok := s.receivedPackets.Pop()
+						if !ok {
+							break
+						}
+						if processed := s.handlePacketImpl(p); processed {
+							wasProcessed = true
+						}
 						select {
-						case p := <-s.receivedPackets:
-							if processed := s.handlePacketImpl(p); processed {
-								wasProcessed = true
-							}
-							select {
-							case closeErr = <-s.closeChan:
-								break runLoop
-							default:
-							}
+						case closeErr = <-s.closeChan:
+							break runLoop
 						default:
-							break receiveLoop
 						}
 					}
+				}
+				// Re-arm wakeup if packets remain in the queue (e.g. pre-handshake
+				// single-packet pop, or packets arrived while processing the batch).
+				if s.receivedPackets.Len() > 0 {
+					s.receivedPackets.Signal()
 				}
 				// Only reset the timers if this packet was actually processed.
 				// This avoids modifying any state when handling undecryptable packets,
@@ -654,7 +655,7 @@ runLoop:
 		if keepAliveTime := s.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
 			s.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
-			s.framer.QueueControlFrame(&wire.PingFrame{})
+			s.framer.QueueControlFrame(sharedPingFrame)
 			s.keepAlivePingSent = true
 		} else if !s.handshakeComplete && now.Sub(s.creationTime) >= s.config.handshakeTimeout() {
 			s.destroyImpl(qerr.ErrHandshakeTimeout)
@@ -937,7 +938,9 @@ func (s *connection) handleShortHeaderPacket(p receivedPacket) bool {
 
 	destConnID, err := wire.ParseConnectionID(p.data, s.srcConnIDLen)
 	if err != nil {
-		s.tracer.DroppedPacket(logging.PacketType1RTT, protocol.InvalidPacketNumber, protocol.ByteCount(len(p.data)), logging.PacketDropHeaderParseError)
+		if s.tracer != nil && s.tracer.DroppedPacket != nil {
+			s.tracer.DroppedPacket(logging.PacketType1RTT, protocol.InvalidPacketNumber, protocol.ByteCount(len(p.data)), logging.PacketDropHeaderParseError)
+		}
 		return false
 	}
 	pn, pnLen, keyPhase, data, err := s.unpacker.UnpackShortHeader(p.rcvTime, p.data)
@@ -1318,11 +1321,8 @@ func (s *connection) handleFrames(
 		// An error occurred handling a previous frame.
 		// Don't handle the current frame.
 		if handleErr != nil {
-			switch f := frame.(type) {
-			case *wire.StreamFrame:
+			if f, ok := frame.(*wire.StreamFrame); ok {
 				f.PutBack()
-			case *wire.DatagramFrame:
-				wire.PutDatagramFrame(f)
 			}
 			continue
 		}
@@ -1362,7 +1362,9 @@ func (s *connection) handleFrame(
 	rcvTime time.Time,
 ) error {
 	var err error
-	wire.LogFrame(s.logger, f, false)
+	if s.logger.Debug() {
+		wire.LogFrame(s.logger, f, false)
+	}
 	switch frame := f.(type) {
 	case *wire.CryptoFrame:
 		err = s.handleCryptoFrame(frame, encLevel, rcvTime)
@@ -1414,11 +1416,9 @@ func (s *connection) handleFrame(
 // handlePacket is called by the server with a new packet
 func (s *connection) handlePacket(p receivedPacket) {
 	// Discard packets once the amount of queued packets is larger than
-	// the channel size, protocol.MaxConnUnprocessedPackets
-	select {
-	case s.receivedPackets <- p:
-	default:
-		// Dropped: release the buffer (and its pooled address).
+	// the maximum queue capacity, protocol.MaxConnUnprocessedPackets.
+	if !s.receivedPackets.Push(p) {
+		// Dropped: release the buffer (and its embedded address).
 		if p.buffer != nil {
 			p.buffer.Release()
 		}
@@ -1619,10 +1619,6 @@ func (s *connection) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encr
 
 func (s *connection) handleDatagramFrame(f *wire.DatagramFrame) error {
 	if f.Length(s.version) > wire.MaxDatagramSize {
-		// The frame (and its pooled Data) is not going to be delivered to the
-		// queue: return it before closing the connection over the protocol
-		// violation.
-		wire.PutDatagramFrame(f)
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: "DATAGRAM frame too large",
@@ -2012,14 +2008,15 @@ func (s *connection) sendPackets(now time.Time) error {
 
 func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	for {
-		buf := getPacketBuffer()
 		ecn := s.sentPacketHandler.ECNMode(true)
-		if _, err := s.appendOneShortHeaderPacket(buf, s.maxPacketSize(), ecn, now); err != nil {
-			if err == errNothingToPack {
+		buf, _, err := s.appendOneShortHeaderPacketLazy(nil, false, s.maxPacketSize(), ecn, now)
+		if err != nil {
+			if buf != nil {
 				buf.Release()
+			}
+			if err == errNothingToPack {
 				return nil
 			}
-			buf.Release()
 			return err
 		}
 
@@ -2037,7 +2034,7 @@ func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 			return nil
 		}
 		// Prioritize receiving of packets over sending out more packets.
-		if len(s.receivedPackets) > 0 {
+		if s.receivedPackets.Len() > 0 {
 			s.pacingDeadline = deadlineSendImmediately
 			return nil
 		}
@@ -2061,12 +2058,10 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	// segments counts the packets merged into the batch in buf.
 	var segments int
 	for {
-		// Each GSO batch gets its own buffer: sendQueue.Send hands the
-		// buffer to the send goroutine (async write + Release), so the
-		// buffer must not be reused by this loop after Send. Reusing a
-		// sent buffer races with conn.Write and with the pool Release,
-		// corrupting packets and poisoning the buffer pool.
-		buf := getLargePacketBuffer()
+		// Each GSO batch gets its own buffer, acquired lazily only once the
+		// first packet actually has a payload to pack (avoiding speculative
+		// 20 KiB buffer checkouts when nothing is ready to send).
+		var buf *packetBuffer
 		for {
 			// GSO requires every segment but the last to be exactly segSize,
 			// and the last to be *at most* segSize. Cap the packet size at the
@@ -2078,14 +2073,20 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 				packSize = segSize
 			}
 			var dontSendMore bool
-			size, err := s.appendOneShortHeaderPacket(buf, packSize, ecn, now)
+			var size protocol.ByteCount
+			var err error
+			buf, size, err = s.appendOneShortHeaderPacketLazy(buf, true, packSize, ecn, now)
 			if err != nil {
 				if err != errNothingToPack {
-					buf.Release()
+					if buf != nil {
+						buf.Release()
+					}
 					return err
 				}
-				if buf.Len() == 0 {
-					buf.Release()
+				if buf == nil || buf.Len() == 0 {
+					if buf != nil {
+						buf.Release()
+					}
 					return nil
 				}
 				dontSendMore = true
@@ -2139,7 +2140,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			}
 
 			// Prioritize receiving of packets over sending out more packets.
-			if len(s.receivedPackets) > 0 {
+			if s.receivedPackets.Len() > 0 {
 				s.pacingDeadline = deadlineSendImmediately
 				return nil
 			}
@@ -2173,8 +2174,9 @@ func (s *connection) maybeSendAckOnlyPacket(now time.Time) error {
 	ecn := s.sentPacketHandler.ECNMode(true)
 	p, buf, err := s.packer.PackAckOnlyPacket(s.maxPacketSize(), now, s.version)
 	if err != nil {
-		// PackAckOnlyPacket already acquired a buffer; release it on error.
-		buf.Release()
+		if buf != nil {
+			buf.Release()
+		}
 		if err == errNothingToPack {
 			return nil
 		}
@@ -2229,18 +2231,38 @@ func (s *connection) sendProbePacket(sendMode ackhandler.SendMode, now time.Time
 	return s.sendPackedCoalescedPacket(packet, s.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket()), now)
 }
 
-// appendOneShortHeaderPacket appends a new packet to the given packetBuffer.
-// If there was nothing to pack, the returned size is 0.
-func (s *connection) appendOneShortHeaderPacket(buf *packetBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now time.Time) (protocol.ByteCount, error) {
-	startLen := buf.Len()
-	p, err := s.packer.AppendPacket(buf, maxSize, now, s.version)
+type lazyPacketPacker interface {
+	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, error)
+}
+
+// appendOneShortHeaderPacketLazy appends a new packet to buf, acquiring a new
+// packet buffer lazily only when buf is nil and there is data to pack.
+func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large bool, maxSize protocol.ByteCount, ecn protocol.ECN, now time.Time) (*packetBuffer, protocol.ByteCount, error) {
+	var p shortHeaderPacket
+	var err error
+	var startLen protocol.ByteCount
+	if buf != nil {
+		startLen = buf.Len()
+	}
+	if lp, ok := s.packer.(lazyPacketPacker); ok {
+		p, buf, err = lp.appendPacketLazy(buf, large, maxSize, now, s.version)
+	} else {
+		if buf == nil {
+			if large {
+				buf = getLargePacketBuffer()
+			} else {
+				buf = getPacketBuffer()
+			}
+		}
+		p, err = s.packer.AppendPacket(buf, maxSize, now, s.version)
+	}
 	if err != nil {
-		return 0, err
+		return buf, 0, err
 	}
 	size := buf.Len() - startLen
 	s.logShortHeaderPacket(p.DestConnID, p.Ack, p.Frames, p.StreamFrames, p.PacketNumber, p.PacketNumberLen, p.KeyPhase, ecn, size, false)
 	s.registerPackedShortHeaderPacket(p, ecn, now)
-	return size, nil
+	return buf, size, nil
 }
 
 func (s *connection) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, now time.Time) {
@@ -2445,6 +2467,12 @@ func (s *connection) onMTUIncreased(mtu protocol.ByteCount) {
 }
 
 func (s *connection) SendDatagram(p []byte) error {
+	return s.SendDatagramWithPrefix(nil, p)
+}
+
+// SendDatagramWithPrefix sends a QUIC datagram consisting of prefix followed by
+// p, copying directly into the pooled DATAGRAM frame buffer in a single pass.
+func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 	if !s.supportsDatagrams() {
 		return errors.New("datagram support disabled")
 	}
@@ -2457,14 +2485,16 @@ func (s *connection) SendDatagram(p []byte) error {
 		f.MaxDataLen(s.peerParams.MaxDatagramFrameSize, s.version),
 		protocol.ByteCount(s.maxPayloadSizeEstimate.Load()),
 	)
-	if protocol.ByteCount(len(p)) > maxDataLen {
+	totalLen := len(prefix) + len(p)
+	if protocol.ByteCount(totalLen) > maxDataLen {
 		wire.PutDatagramFrame(f)
 		return &DatagramTooLargeError{
 			MaxDataLen: int64(maxDataLen),
 		}
 	}
-	f.Data = quicpool.GetBuffer(len(p))
-	copy(f.Data, p)
+	f.Data = quicpool.GetBuffer(totalLen)
+	n := copy(f.Data, prefix)
+	copy(f.Data[n:], p)
 	return s.datagramQueue.Add(f)
 }
 

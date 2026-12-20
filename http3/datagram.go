@@ -3,6 +3,9 @@ package http3
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+
+	"github.com/daeuniverse/quic-go/internal/utils/ringbuffer"
 )
 
 const maxQuarterStreamID = 1<<60 - 1
@@ -14,11 +17,11 @@ type datagrammer struct {
 	release      func([]byte)
 
 	hasData chan struct{}
-	queue   [][]byte // TODO: use a ring buffer
+	queue   ringbuffer.RingBuffer[[]byte]
 
 	mx         sync.Mutex
 	closed     bool
-	sendErr    error
+	sendErr    atomic.Pointer[error]
 	receiveErr error
 }
 
@@ -43,20 +46,17 @@ func (d *datagrammer) SetReceiveError(err error) {
 }
 
 func (d *datagrammer) SetSendError(err error) {
-	d.mx.Lock()
-	defer d.mx.Unlock()
-
-	d.sendErr = err
+	if err == nil {
+		d.sendErr.Store(nil)
+		return
+	}
+	d.sendErr.Store(&err)
 }
 
 func (d *datagrammer) Send(b []byte) error {
-	d.mx.Lock()
-	sendErr := d.sendErr
-	d.mx.Unlock()
-	if sendErr != nil {
-		return sendErr
+	if errPtr := d.sendErr.Load(); errPtr != nil {
+		return *errPtr
 	}
-
 	return d.sendDatagram(b)
 }
 
@@ -66,8 +66,13 @@ func (d *datagrammer) Send(b []byte) error {
 func (d *datagrammer) releaseQueued() {
 	d.mx.Lock()
 	d.closed = true
-	queued := d.queue
-	d.queue = nil
+	var queued [][]byte
+	if !d.queue.Empty() {
+		queued = make([][]byte, 0, d.queue.Len())
+		for !d.queue.Empty() {
+			queued = append(queued, d.queue.PopFront())
+		}
+	}
 	d.mx.Unlock()
 	for _, b := range queued {
 		d.release(b)
@@ -91,10 +96,13 @@ func (d *datagrammer) enqueue(data []byte) bool {
 	if d.closed || d.receiveErr != nil {
 		return false
 	}
-	if len(d.queue) >= streamDatagramQueueLen {
+	if d.queue.Cap() == 0 {
+		d.queue.Init(streamDatagramQueueLen)
+	}
+	if d.queue.Len() >= streamDatagramQueueLen {
 		return false
 	}
-	d.queue = append(d.queue, data)
+	d.queue.PushBack(data)
 	d.signalHasData()
 	return true
 }
@@ -102,9 +110,8 @@ func (d *datagrammer) enqueue(data []byte) bool {
 func (d *datagrammer) Receive(ctx context.Context) ([]byte, error) {
 start:
 	d.mx.Lock()
-	if len(d.queue) >= 1 {
-		data := d.queue[0]
-		d.queue = d.queue[1:]
+	if !d.queue.Empty() {
+		data := d.queue.PopFront()
 		d.mx.Unlock()
 		return data, nil
 	}
