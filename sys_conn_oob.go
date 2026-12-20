@@ -171,6 +171,10 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 	if int(c.readPos) == c.msgCount { // all messages read. Read the next batch of messages.
 		n, err := c.read.read(c, int(c.readPos))
 		if n == 0 || err != nil {
+			// Reset cursor so the next read reuses the already-allocated buffers
+			// in c.buffers instead of overwriting and leaking them.
+			c.readPos = 0
+			c.msgCount = 0
 			return receivedPacket{}, err
 		}
 		c.msgCount = n
@@ -180,6 +184,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 	i := int(c.readPos)
 	payload, oob, addr := c.read.datagram(c, i)
 	buffer := c.buffers[i]
+	c.buffers[i] = nil
 	c.readPos++
 
 	p := receivedPacket{
@@ -191,6 +196,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 	for len(oob) > 0 {
 		hdr, body, remainder, err := unix.ParseOneSocketControlMessage(oob)
 		if err != nil {
+			buffer.Release()
 			return receivedPacket{}, err
 		}
 		if hdr.Level == unix.IPPROTO_IP {
@@ -233,6 +239,19 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		oob = remainder
 	}
 	return p, nil
+}
+
+// releaseBuffers returns any parked batch receive buffers to the pool.
+// Must only be called on the ReadPacket goroutine after it stops reading.
+func (c *oobConn) releaseBuffers() {
+	for i, buf := range c.buffers {
+		if buf != nil {
+			buf.Release()
+			c.buffers[i] = nil
+		}
+	}
+	c.readPos = 0
+	c.msgCount = 0
 }
 
 // sendmsgOp carries the per-send state through the RawConn.Write callback

@@ -1318,6 +1318,12 @@ func (s *connection) handleFrames(
 		// An error occurred handling a previous frame.
 		// Don't handle the current frame.
 		if handleErr != nil {
+			switch f := frame.(type) {
+			case *wire.StreamFrame:
+				f.PutBack()
+			case *wire.DatagramFrame:
+				wire.PutDatagramFrame(f)
+			}
 			continue
 		}
 		if err := s.handleFrame(frame, encLevel, destConnID, rcvTime); err != nil {

@@ -992,6 +992,10 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		var err error
 		raw, err = pl.ack.Append(raw, v)
 		if err != nil {
+			if pl.datagram != nil {
+				wire.PutDatagramFrame(pl.datagram)
+				pl.datagram = nil
+			}
 			return nil, pl, err
 		}
 	}
@@ -1011,6 +1015,10 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		var err error
 		raw, err = f.Frame.Append(raw, v)
 		if err != nil {
+			if pl.datagram != nil {
+				wire.PutDatagramFrame(pl.datagram)
+				pl.datagram = nil
+			}
 			return nil, pl, err
 		}
 	}
@@ -1018,6 +1026,8 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		var err error
 		raw, err = pl.datagram.Append(raw, v)
 		if err != nil {
+			wire.PutDatagramFrame(pl.datagram)
+			pl.datagram = nil
 			return nil, pl, err
 		}
 		// Send-side DATAGRAM frames are pooled (see connection.SendDatagram):

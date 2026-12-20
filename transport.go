@@ -513,6 +513,9 @@ func (t *Transport) close(e error) {
 
 func (t *Transport) listen(conn rawConn) {
 	defer close(t.listening)
+	if r, ok := conn.(interface{ releaseBuffers() }); ok {
+		defer r.releaseBuffers()
+	}
 
 	for {
 		p, err := conn.ReadPacket()
@@ -544,6 +547,7 @@ func (t *Transport) listen(conn rawConn) {
 
 func (t *Transport) handlePacket(p receivedPacket) {
 	if len(p.data) == 0 {
+		p.buffer.MaybeRelease()
 		return
 	}
 	if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {

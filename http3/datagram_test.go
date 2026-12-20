@@ -73,4 +73,13 @@ var _ = Describe("Datagrams", func() {
 		Expect(dg.Send([]byte("foobar"))).To(MatchError(testErr))
 		Expect(sent).To(Equal([]byte("foobar")))
 	})
+
+	It("rejects enqueue after releaseQueued", func() {
+		var released int
+		dg := newDatagrammer(nil, func([]byte) { released++ })
+		Expect(dg.enqueue([]byte("a"))).To(BeTrue())
+		dg.releaseQueued()
+		Expect(released).To(Equal(1))
+		Expect(dg.enqueue([]byte("b"))).To(BeFalse())
+	})
 })

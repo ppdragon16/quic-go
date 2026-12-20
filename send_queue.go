@@ -43,6 +43,12 @@ func newSendQueue(conn sendConn) sender {
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 	select {
+	case <-h.runStopped:
+		p.Release()
+		return
+	default:
+	}
+	select {
 	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
@@ -51,7 +57,21 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 			default:
 			}
 		}
+		// If Run exited concurrently while we queued p, drain so p is not stranded.
+		select {
+		case <-h.runStopped:
+			for {
+				select {
+				case queued := <-h.queue:
+					queued.buf.Release()
+				default:
+					return
+				}
+			}
+		default:
+		}
 	case <-h.runStopped:
+		p.Release()
 	default:
 		panic("sendQueue.Send would have blocked")
 	}

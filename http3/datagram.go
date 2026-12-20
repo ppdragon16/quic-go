@@ -17,6 +17,7 @@ type datagrammer struct {
 	queue   [][]byte // TODO: use a ring buffer
 
 	mx         sync.Mutex
+	closed     bool
 	sendErr    error
 	receiveErr error
 }
@@ -64,6 +65,7 @@ func (d *datagrammer) Send(b []byte) error {
 // pool buffers would otherwise wait for the GC.
 func (d *datagrammer) releaseQueued() {
 	d.mx.Lock()
+	d.closed = true
 	queued := d.queue
 	d.queue = nil
 	d.mx.Unlock()
@@ -86,7 +88,7 @@ func (d *datagrammer) enqueue(data []byte) bool {
 	d.mx.Lock()
 	defer d.mx.Unlock()
 
-	if d.receiveErr != nil {
+	if d.closed || d.receiveErr != nil {
 		return false
 	}
 	if len(d.queue) >= streamDatagramQueueLen {

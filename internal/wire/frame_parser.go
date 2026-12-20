@@ -188,6 +188,12 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 		return nil, 0, err
 	}
 	if !p.isAllowedAtEncLevel(frame, encLevel) {
+		switch f := frame.(type) {
+		case *StreamFrame:
+			f.PutBack()
+		case *DatagramFrame:
+			PutDatagramFrame(f)
+		}
 		return nil, l, fmt.Errorf("%s not allowed at encryption level %s", reflect.TypeOf(frame).Elem().Name(), encLevel)
 	}
 	return frame, l, nil

@@ -170,3 +170,19 @@ func TestSendQueueWriteError(t *testing.T) {
 		t.Fatal("timeout")
 	}
 }
+
+func TestSendQueueSendAfterStopReleasesBuffer(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	c := NewMockSendConn(mockCtrl)
+	q := newSendQueue(c)
+
+	go q.Run()
+	q.Close()
+
+	before, _, _ := PacketBufferPoolStats()
+	for i := 0; i < 4; i++ {
+		q.Send(getPacketWithContents([]byte("dropped")), 0, protocol.ECNNon)
+	}
+	after, _, _ := PacketBufferPoolStats()
+	require.Equal(t, before.InFlight(), after.InFlight(), "buffers leaked when Send called after Run stopped")
+}

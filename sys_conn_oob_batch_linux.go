@@ -81,9 +81,11 @@ func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
 	// Acquire fresh packet buffers for the slots consumed since the last
 	// batch. The remaining slots still hold pristine buffers and are reused.
 	for i := 0; i < refill; i++ {
-		buffer := getPacketBuffer()
-		buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-		c.buffers[i] = buffer
+		if c.buffers[i] == nil {
+			buffer := getPacketBuffer()
+			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
+			c.buffers[i] = buffer
+		}
 	}
 	for i := 0; i < batchSize; i++ {
 		buffer := c.buffers[i]

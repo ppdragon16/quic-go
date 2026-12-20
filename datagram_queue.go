@@ -184,6 +184,7 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		select {
 		case <-h.closed:
 			h.sendMx.Unlock()
+			wire.PutDatagramFrame(f)
 			return h.closeErr
 		default:
 		}

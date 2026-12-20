@@ -54,9 +54,11 @@ func (r *wrappedOOBRead) read(c *oobConn, refill int) (int, error) {
 	// never filled (the first read reports refill 0) are allocated lazily: the
 	// reader must not hand the batch provider nil buffers.
 	for i := uint8(0); i < uint8(refill); i++ {
-		buffer := getPacketBuffer()
-		buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
-		c.buffers[i] = buffer
+		if c.buffers[i] == nil {
+			buffer := getPacketBuffer()
+			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
+			c.buffers[i] = buffer
+		}
 	}
 	for i := 0; i < batchSize; i++ {
 		buffer := c.buffers[i]
