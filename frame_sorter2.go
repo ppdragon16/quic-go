@@ -177,6 +177,7 @@ func (q *fastQueue) drainTo(head *frameChunk) *frameChunk {
 	var tail *frameChunk
 	for q.len > 0 {
 		e := q.buf[q.write]
+		q.buf[q.write] = frameEntry{} // drop stale frame/Data reference
 		q.write = (q.write + 1) % cap(q.buf)
 		q.len--
 		if tail == nil || tail.len == frameChunkSize {
@@ -589,6 +590,7 @@ func (s *frameSorter2) splitChunk(c *frameChunk) {
 	mid := frameChunkSize / 2
 	newC := allocChunk()
 	copy(newC.entries[:], c.entries[mid:c.len])
+	clear(c.entries[mid:c.len])
 	newC.len = c.len - mid
 	c.len = mid
 

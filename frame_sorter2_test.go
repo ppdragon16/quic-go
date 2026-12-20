@@ -924,3 +924,40 @@ func TestFrameSorter2GapCount(t *testing.T) {
 		require.False(t, s.HasMoreData())
 	})
 }
+
+func TestFrameSorter2ClearsStaleSlotRefs(t *testing.T) {
+	t.Run("fastQueue.drainTo clears ring slots", func(t *testing.T) {
+		s := newFrameSorter2()
+		for i := 0; i < 4; i++ {
+			f := wire.GetStreamFrame()
+			f.Data = append(f.Data, 'a')
+			require.NoError(t, s.Push(f.Data, protocol.ByteCount(i), f))
+		}
+		// Trigger drainTo by pushing an out-of-order frame.
+		ooo := wire.GetStreamFrame()
+		ooo.Data = append(ooo.Data, 'z')
+		require.NoError(t, s.Push(ooo.Data, 100, ooo))
+		for i, e := range s.queue.buf {
+			require.Nil(t, e.Data, "ring slot %d retained Data after drainTo", i)
+			require.Nil(t, e.frame, "ring slot %d retained frame after drainTo", i)
+		}
+		s.Release()
+	})
+
+	t.Run("splitChunk clears upper half of source chunk", func(t *testing.T) {
+		s := newFrameSorter2()
+		// Push frameChunkSize+1 non-contiguous frames to trigger splitChunk.
+		for i := 0; i <= frameChunkSize; i++ {
+			f := wire.GetStreamFrame()
+			f.Data = append(f.Data, 'x')
+			require.NoError(t, s.Push(f.Data, protocol.ByteCount(i*10+10), f))
+		}
+		require.NotNil(t, s.head)
+		require.NotNil(t, s.head.next)
+		for i := s.head.len; i < frameChunkSize; i++ {
+			require.Nil(t, s.head.entries[i].Data, "chunk slot %d retained Data after splitChunk", i)
+			require.Nil(t, s.head.entries[i].frame, "chunk slot %d retained frame after splitChunk", i)
+		}
+		s.Release()
+	})
+}
