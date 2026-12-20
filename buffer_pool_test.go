@@ -42,3 +42,29 @@ func TestBufferPoolSplitting(t *testing.T) {
 	buf.Decrement()
 	require.Panics(t, func() { buf.Decrement() })
 }
+
+func TestPacketBufferBudgetScaling(t *testing.T) {
+	// 32 MiB router -> clamped to 1 MiB floor per ring
+	b32 := computePacketBufferBudgetForLimit(32 << 20)
+	require.Equal(t, minPacketBufferByteBudget, b32)
+	require.Equal(t, 512, ringCapacity(protocol.MaxPacketBufferSize, b32))
+	require.Equal(t, 32, ringCapacity(protocol.MaxLargePacketBufferSize, b32))
+
+	// 64 MiB router -> 2 MiB per ring (1024 small, 64 large)
+	b64 := computePacketBufferBudgetForLimit(64 << 20)
+	require.Equal(t, 2<<20, b64)
+	require.Equal(t, 1024, ringCapacity(protocol.MaxPacketBufferSize, b64))
+	require.Equal(t, 64, ringCapacity(protocol.MaxLargePacketBufferSize, b64))
+
+	// 128 MiB router -> 4 MiB per ring (2048 small, 128 large)
+	b128 := computePacketBufferBudgetForLimit(128 << 20)
+	require.Equal(t, 4<<20, b128)
+	require.Equal(t, 2048, ringCapacity(protocol.MaxPacketBufferSize, b128))
+	require.Equal(t, 128, ringCapacity(protocol.MaxLargePacketBufferSize, b128))
+
+	// 1 GiB+ host -> clamped to 8 MiB ceiling per ring (4096 small, 256 large)
+	b1G := computePacketBufferBudgetForLimit(1 << 30)
+	require.Equal(t, maxPacketBufferByteBudget, b1G)
+	require.Equal(t, 4096, ringCapacity(protocol.MaxPacketBufferSize, b1G))
+	require.Equal(t, 256, ringCapacity(protocol.MaxLargePacketBufferSize, b1G))
+}

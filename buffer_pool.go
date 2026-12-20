@@ -1,8 +1,13 @@
 package quic
 
 import (
+	"math"
 	"net"
 	"net/netip"
+	"os"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -149,9 +154,13 @@ const (
 	// get/put. Leftover expired entries are drained on later passes.
 	poolSweepBatch = 512
 
-	// packetBufferByteBudget caps how many bytes each packet-buffer ring may
-	// retain across GCs (8 MiB, mirroring the outbound/pool budget).
-	packetBufferByteBudget = 8 << 20
+	// packetBufferBudgetDivisor converts usable process memory into the byte
+	// budget for EACH packet-buffer ring (bufferPool + largeBufferPool = 2
+	// rings total, so together they retain at most usableMem / 16 = 6.25%).
+	// Clamped to [minPacketBufferByteBudget, maxPacketBufferByteBudget].
+	packetBufferBudgetDivisor = 32
+	minPacketBufferByteBudget = 1 << 20 // 1 MiB per ring (2 MiB combined floor)
+	maxPacketBufferByteBudget = 8 << 20 // 8 MiB per ring (16 MiB combined ceiling)
 
 	// ringPoolShards is the number of cache-line-isolated ring shards.
 	ringPoolShards = 4
@@ -428,12 +437,91 @@ func PacketBufferPoolStats() (buffer, large, addr PoolStats) {
 	return getBufferPool().stats(), getLargeBufferPool().stats(), PoolStats{}
 }
 
-// ringCapacity returns the ring capacity for a buffer of bufSize bytes: the
-// byte budget divided by bufSize, rounded down to a power of two so the
-// mask-based ring indexing stays valid.
-func ringCapacity(bufSize int) int {
-	n := packetBufferByteBudget / bufSize
-	c := 1
+// computePacketBufferBudget derives the per-ring byte budget for bufferPool
+// and largeBufferPool from the tightest available memory limit: an explicit
+// QUIC_PACKET_BUFFER_BUDGET_MB override, then the minimum of GOMEMLIMIT,
+// cgroup v2/v1 limits, and /proc/meminfo MemTotal.
+func computePacketBufferBudget() int {
+	if v := os.Getenv("QUIC_PACKET_BUFFER_BUDGET_MB"); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
+			return int(mb << 20)
+		}
+	}
+	lim := int64(math.MaxInt64)
+	if v := debug.SetMemoryLimit(-1); v > 0 && v < lim {
+		lim = v
+	}
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",                   // cgroup v2
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
+	} {
+		if m := readCgroupMemoryLimit(path); m > 0 && m < lim {
+			lim = m
+		}
+	}
+	if m := readProcMemTotal(); m > 0 && m < lim {
+		lim = m
+	}
+	return computePacketBufferBudgetForLimit(lim)
+}
+
+func computePacketBufferBudgetForLimit(lim int64) int {
+	if lim <= 0 || lim == math.MaxInt64 {
+		return maxPacketBufferByteBudget
+	}
+	b := lim / packetBufferBudgetDivisor
+	if b < minPacketBufferByteBudget {
+		return minPacketBufferByteBudget
+	}
+	if b > maxPacketBufferByteBudget {
+		return maxPacketBufferByteBudget
+	}
+	return int(b)
+}
+
+func readCgroupMemoryLimit(path string) int64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 || v >= 1<<60 {
+		return 0
+	}
+	return v
+}
+
+func readProcMemTotal() int64 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kb <= 0 {
+			return 0
+		}
+		return kb << 10
+	}
+	return 0
+}
+
+// ringCapacity returns the ring capacity for a buffer of bufSize bytes given
+// a per-ring byte budget, rounded down to a power of two (at least ringPoolShards).
+func ringCapacity(bufSize, byteBudget int) int {
+	n := byteBudget / bufSize
+	c := ringPoolShards
 	for c*2 <= n {
 		c *= 2
 	}
@@ -445,16 +533,17 @@ func ringCapacity(bufSize int) int {
 // getters above, so the ring storage is only allocated when a QUIC connection
 // first needs it.
 func initPools() {
+	budget := computePacketBufferBudget()
 	bufferPool = newRingPool(func() *packetBuffer {
 		pb := &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
 		pb.udpAddr.IP = pb.ipBuf[:0]
 		return pb
-	}, ringCapacity(protocol.MaxPacketBufferSize), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxPacketBufferSize)
+	}, ringCapacity(protocol.MaxPacketBufferSize, budget), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxPacketBufferSize)
 	largeBufferPool = newRingPool(func() *packetBuffer {
 		pb := &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
 		pb.udpAddr.IP = pb.ipBuf[:0]
 		return pb
-	}, ringCapacity(protocol.MaxLargePacketBufferSize), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxLargePacketBufferSize)
+	}, ringCapacity(protocol.MaxLargePacketBufferSize, budget), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxLargePacketBufferSize)
 
 	// Background coarse clock and sweeper: ticks poolCoarseTick once per second
 	// and periodically demotes expired objects from each ring into the
