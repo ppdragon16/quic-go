@@ -136,4 +136,14 @@ func TestSendConnSendmsgFailures(t *testing.T) {
 		rawConn.EXPECT().WritePacket([]byte("foobar"), remoteAddr, gomock.Any(), gomock.Any(), protocol.ECNCE).Return(0, errNotPermitted).Times(2)
 		require.Error(t, c.Write([]byte("foobar"), 0, protocol.ECNCE))
 	})
+
+	t.Run("non-GSO EIO does not enter GSO fallback loop", func(t *testing.T) {
+		rawConn := NewMockRawConn(gomock.NewController(t))
+		rawConn.EXPECT().LocalAddr()
+		rawConn.EXPECT().capabilities().Return(connCapabilities{GSO: true}).AnyTimes()
+		c := newSendConn(rawConn, remoteAddr, packetInfo{}, utils.DefaultLogger)
+		rawConn.EXPECT().WritePacket([]byte("foobar"), remoteAddr, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, errGSO)
+		require.ErrorIs(t, c.Write([]byte("foobar"), 0, protocol.ECNNon), errGSO)
+		require.True(t, c.capabilities().GSO)
+	})
 }

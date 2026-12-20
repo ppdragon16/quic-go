@@ -31,7 +31,7 @@ func sendmsgRaw(fd int, p, oob, sa []byte) (int, error) {
 	}
 	n, _, errno := syscall.Syscall6(syscall.SYS_SENDMSG, uintptr(fd), uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 0)
 	if errno != 0 {
-		return int(n), errno
+		return 0, errno
 	}
 	return int(n), nil
 }

@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,4 +89,23 @@ func TestGSOError(t *testing.T) {
 	require.True(t, isGSOError(errGSO))
 	require.False(t, isGSOError(nil))
 	require.False(t, isGSOError(errors.New("test")))
+}
+
+func TestSendmsgOpWrapsSyscallError(t *testing.T) {
+	c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer c.Close()
+
+	oobConn, err := newConn(c.(*net.UDPConn), false)
+	require.NoError(t, err)
+
+	// Passing a malformed cmsg (cmsg_len == 0) triggers EINVAL from sendmsg(2);
+	// the returned error must be wrapped as *os.SyscallError{Syscall: "sendmsg"}
+	// so isGSOError and isPermissionError classify it properly.
+	n, err := oobConn.WritePacket([]byte("hi"), c.LocalAddr(), make([]byte, unix.CmsgSpace(4)), 0, protocol.ECNUnsupported)
+	require.Zero(t, n)
+	var serr *os.SyscallError
+	require.ErrorAs(t, err, &serr)
+	require.Equal(t, "sendmsg", serr.Syscall)
+	require.True(t, isGSOError(err))
 }
