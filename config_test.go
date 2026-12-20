@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daeuniverse/quic-go/congestion"
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/logging"
 	"github.com/daeuniverse/quic-go/quicvarint"
@@ -72,6 +73,11 @@ func TestConfigHandshakeIdleTimeout(t *testing.T) {
 	require.Equal(t, 11*time.Second, c.handshakeTimeout())
 }
 
+type stubCongestionControl struct {
+	congestion.CongestionControl
+	id int
+}
+
 func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 	t.Helper()
 	c := &Config{}
@@ -86,10 +92,10 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		}
 
 		switch fn := typ.Field(i).Name; fn {
-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback", "InitialCongestionControl":
-			// Functions can't be compared, and InitialCongestionControl has no
-			// built-in concrete implementation (it is provided by callers), so
-			// leave it nil here.
+		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback":
+			// Can't compare functions.
+		case "InitialCongestionControl":
+			f.Set(reflect.ValueOf(&stubCongestionControl{id: 1}))
 		case "Versions":
 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
 		case "ConnectionIDLength":
