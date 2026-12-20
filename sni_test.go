@@ -116,3 +116,41 @@ func TestFindSNIRejectsMalformed(t *testing.T) {
 	require.Error(t, err)
 	_ = sniLen
 }
+
+func buildSyntheticClientHello(exts ...[]byte) []byte {
+	var body []byte
+	body = append(body, 0x03, 0x03)              // legacy_version
+	body = append(body, make([]byte, 32)...)     // random
+	body = append(body, 0)                       // session_id_len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01)  // cipher_suites
+	body = append(body, 0x01, 0x00)              // compression_methods
+	var extBytes []byte
+	for _, e := range exts {
+		extBytes = append(extBytes, e...)
+	}
+	body = append(body, byte(len(extBytes)>>8), byte(len(extBytes)))
+	body = append(body, extBytes...)
+
+	msg := make([]byte, 4+len(body))
+	msg[0] = 1 // ClientHello
+	msg[1] = byte(len(body) >> 16)
+	msg[2] = byte(len(body) >> 8)
+	msg[3] = byte(len(body))
+	copy(msg[4:], body)
+	return msg
+}
+
+func TestFindSNIRejectsMissingHostName(t *testing.T) {
+	// SNI extension containing a non-host_name entry (name_type = 1) only.
+	sniExt := []byte{
+		0x00, 0x00, // extTypeSNI
+		0x00, 0x08, // extLen = 8
+		0x00, 0x06, // nameListLen = 6
+		0x01,       // nameType != 0
+		0x00, 0x03, // nameLen = 3
+		'f', 'o', 'o',
+	}
+	ch := buildSyntheticClientHello(sniExt)
+	_, _, _, err := findSNIAndECH(ch)
+	require.Error(t, err)
+}

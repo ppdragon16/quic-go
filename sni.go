@@ -113,17 +113,18 @@ func findSNIAndECH(data []byte) (sniPos, sniLen, echPos int, err error) {
 			listPos := 2
 			for listPos+3 <= nameListLen+2 {
 				nameType := sniData[listPos]
-				sniLen = int(binary.BigEndian.Uint16(sniData[listPos+1:]))
-				if listPos+3+sniLen > len(sniData) {
+				nameLen := int(binary.BigEndian.Uint16(sniData[listPos+1:]))
+				if listPos+3+nameLen > len(sniData) {
 					return 0, 0, 0, io.ErrUnexpectedEOF
 				}
 				if nameType == 0 { // host_name
 					sniPos = extensionsStart + extPos + 4 + listPos + 3
+					sniLen = nameLen
 					break // stop after first host_name
 				}
-				listPos += 3 + sniLen
+				listPos += 3 + nameLen
 			}
-			if sniPos == 0 {
+			if sniPos == -1 {
 				return 0, 0, 0, errors.New("SNI host_name not found")
 			}
 		case extTypeECH:

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -158,31 +157,36 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 		if err != nil {
 			return len(p), err
 		}
-		if sniPos == -1 && echPos == -1 {
-			// Neither SNI nor ECH found.
+		hasSNI := sniPos >= 0 && sniLen > 0
+		hasECH := echPos > 0
+		if !hasSNI && !hasECH {
+			// Neither SNI nor ECH found (or empty SNI).
 			// There's nothing to scramble.
 			s.scramble = false
 			return len(p), nil
 		}
 		s.end = protocol.ByteCount(len(s.writeBuf))
-		s.cuts[0].start = protocol.ByteCount(sniPos + sniLen/2) // right in the middle
-		s.cuts[0].end = protocol.ByteCount(sniPos + sniLen)
-		if echPos > 0 {
+		nCuts := 0
+		if hasSNI {
+			s.cuts[nCuts] = clientHelloCut{
+				start: protocol.ByteCount(sniPos + sniLen/2), // right in the middle
+				end:   protocol.ByteCount(sniPos + sniLen),
+			}
+			nCuts++
+		}
+		if hasECH {
 			// ECH extension found, cut the ECH extension type value (a uint16) in half
 			start := protocol.ByteCount(echPos + 1)
-			s.cuts[1].start = start
 			// cut somewhere (16 bytes), most likely in the ECH extension value
-			s.cuts[1].end = min(start+16, s.end)
+			s.cuts[nCuts] = clientHelloCut{
+				start: start,
+				end:   min(start+16, s.end),
+			}
+			nCuts++
 		}
-		slices.SortFunc(s.cuts[:], func(a, b clientHelloCut) int {
-			if a.start == protocol.InvalidByteCount {
-				return 1
-			}
-			if a.start > b.start {
-				return 1
-			}
-			return -1
-		})
+		if nCuts == 2 && s.cuts[0].start > s.cuts[1].start {
+			s.cuts[0], s.cuts[1] = s.cuts[1], s.cuts[0]
+		}
 	}
 	return len(p), nil
 }

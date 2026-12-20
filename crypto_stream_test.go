@@ -186,3 +186,52 @@ func TestInitialCryptoStreamClientStatic(t *testing.T) {
 	reassembled := reassembleCryptoData(t, segments)
 	require.Equal(t, append(clientHello, []byte("foobar")...), reassembled)
 }
+
+func TestInitialCryptoStreamECHWithoutSNI(t *testing.T) {
+	skipIfDisableScramblingEnvSet(t)
+
+	// ECH extension (0xfe0d) with no SNI extension.
+	echPayload := make([]byte, 24)
+	echExt := append([]byte{0xfe, 0x0d, 0x00, byte(len(echPayload))}, echPayload...)
+	ch := buildSyntheticClientHello(echExt)
+
+	str := newInitialCryptoStream(true)
+	_, err := str.Write(ch)
+	require.NoError(t, err)
+	require.True(t, str.HasData(), "ECH-only ClientHello must not deadlock HasData")
+
+	segments := make(map[protocol.ByteCount][]byte)
+	for str.HasData() {
+		f := str.PopCryptoFrame(protocol.MaxByteCount)
+		require.NotNil(t, f)
+		segments[f.Offset] = f.Data
+	}
+	require.Equal(t, ch, reassembleCryptoData(t, segments))
+}
+
+func TestInitialCryptoStreamEmptySNI(t *testing.T) {
+	skipIfDisableScramblingEnvSet(t)
+
+	// SNI extension with a zero-length host_name.
+	sniExt := []byte{
+		0x00, 0x00, // extTypeSNI
+		0x00, 0x05, // extLen = 5
+		0x00, 0x03, // nameListLen = 3
+		0x00,       // host_name
+		0x00, 0x00, // sniLen = 0
+	}
+	ch := buildSyntheticClientHello(sniExt)
+
+	str := newInitialCryptoStream(true)
+	_, err := str.Write(ch)
+	require.NoError(t, err)
+	require.True(t, str.HasData())
+
+	segments := make(map[protocol.ByteCount][]byte)
+	for str.HasData() {
+		f := str.PopCryptoFrame(protocol.MaxByteCount)
+		require.NotNil(t, f)
+		segments[f.Offset] = f.Data
+	}
+	require.Equal(t, ch, reassembleCryptoData(t, segments))
+}
