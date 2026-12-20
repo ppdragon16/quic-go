@@ -7,7 +7,12 @@ import (
 )
 
 type sentPacketHistory struct {
-	packets []*packet
+	// ring is a power-of-2 circular buffer indexed by (head + i) & (len(ring) - 1).
+	// Logical index 0 is always non-nil whenever length > 0, and logical index i
+	// corresponds to packet number ring[head].PacketNumber + i.
+	ring   []*packet
+	head   int
+	length int
 
 	numOutstanding int
 
@@ -15,15 +20,14 @@ type sentPacketHistory struct {
 }
 
 func newSentPacketHistory(isAppData bool) *sentPacketHistory {
-	h := &sentPacketHistory{
+	cap := 8
+	if isAppData {
+		cap = 32
+	}
+	return &sentPacketHistory{
+		ring:                make([]*packet, cap),
 		highestPacketNumber: protocol.InvalidPacketNumber,
 	}
-	if isAppData {
-		h.packets = make([]*packet, 0, 32)
-	} else {
-		h.packets = make([]*packet, 0, 6)
-	}
-	return h
 }
 
 func (h *sentPacketHistory) checkSequentialPacketNumberUse(pn protocol.PacketNumber) {
@@ -34,27 +38,48 @@ func (h *sentPacketHistory) checkSequentialPacketNumberUse(pn protocol.PacketNum
 	}
 }
 
+func (h *sentPacketHistory) push(p *packet) {
+	if h.length == len(h.ring) {
+		newRing := make([]*packet, len(h.ring)*2)
+		firstPart := len(h.ring) - h.head
+		copy(newRing, h.ring[h.head:])
+		copy(newRing[firstPart:], h.ring[:h.head])
+		h.ring = newRing
+		h.head = 0
+	}
+	h.ring[(h.head+h.length)&(len(h.ring)-1)] = p
+	h.length++
+}
+
+func (h *sentPacketHistory) at(i int) *packet {
+	return h.ring[(h.head+i)&(len(h.ring)-1)]
+}
+
+func (h *sentPacketHistory) setAt(i int, p *packet) {
+	h.ring[(h.head+i)&(len(h.ring)-1)] = p
+}
+
 func (h *sentPacketHistory) SkippedPacket(pn protocol.PacketNumber) {
 	h.checkSequentialPacketNumberUse(pn)
 	h.highestPacketNumber = pn
-	h.packets = append(h.packets, &packet{
-		PacketNumber:  pn,
-		skippedPacket: true,
-	})
+	p := getPacket()
+	p.PacketNumber = pn
+	p.skippedPacket = true
+	h.push(p)
 }
 
 func (h *sentPacketHistory) SentNonAckElicitingPacket(pn protocol.PacketNumber) {
 	h.checkSequentialPacketNumberUse(pn)
 	h.highestPacketNumber = pn
-	if len(h.packets) > 0 {
-		h.packets = append(h.packets, nil)
+	if h.length > 0 {
+		h.push(nil)
 	}
 }
 
 func (h *sentPacketHistory) SentAckElicitingPacket(p *packet) {
 	h.checkSequentialPacketNumberUse(p.PacketNumber)
 	h.highestPacketNumber = p.PacketNumber
-	h.packets = append(h.packets, p)
+	h.push(p)
 	if p.outstanding() {
 		h.numOutstanding++
 	}
@@ -62,12 +87,13 @@ func (h *sentPacketHistory) SentAckElicitingPacket(p *packet) {
 
 // Iterate iterates through all packets.
 func (h *sentPacketHistory) Iterate(cb func(*packet) (cont bool, err error)) error {
-	for i := 0; i < len(h.packets); {
-		p := h.packets[i]
+	for i := 0; i < h.length; {
+		p := h.ring[(h.head+i)&(len(h.ring)-1)]
 		if p == nil {
 			i++
 			continue
 		}
+		pPN := p.PacketNumber
 		cont, err := cb(p)
 		if err != nil {
 			return err
@@ -75,11 +101,18 @@ func (h *sentPacketHistory) Iterate(cb func(*packet) (cont bool, err error)) err
 		if !cont {
 			return nil
 		}
-		// The callback may have removed p and compacted the slice via
-		// copy-to-head (cleanupStart), shifting the next packet into index i.
-		// Only advance when p is still at index i; otherwise revisit it.
-		if i < len(h.packets) && h.packets[i] == p {
-			i++
+		// The callback may have removed p (or earlier packets) and advanced h.head
+		// via cleanupStart. Recompute the next logical index from the current head's
+		// packet number so we never skip or revisit any packet.
+		if h.length == 0 {
+			return nil
+		}
+		firstPN := h.ring[h.head].PacketNumber
+		nextPN := pPN + 1
+		if nextPN <= firstPN {
+			i = 0
+		} else {
+			i = int(nextPN - firstPN)
 		}
 	}
 	return nil
@@ -90,8 +123,9 @@ func (h *sentPacketHistory) FirstOutstanding() *packet {
 	if !h.HasOutstandingPackets() {
 		return nil
 	}
-	for _, p := range h.packets {
-		if p != nil && p.outstanding() {
+	mask := len(h.ring) - 1
+	for i := 0; i < h.length; i++ {
+		if p := h.ring[(h.head+i)&mask]; p != nil && p.outstanding() {
 			return p
 		}
 	}
@@ -99,7 +133,7 @@ func (h *sentPacketHistory) FirstOutstanding() *packet {
 }
 
 func (h *sentPacketHistory) Len() int {
-	return len(h.packets)
+	return h.length
 }
 
 func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {
@@ -107,43 +141,44 @@ func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {
 	if !ok {
 		return fmt.Errorf("packet %d not found in sent packet history", pn)
 	}
-	p := h.packets[idx]
+	p := h.at(idx)
 	if p.outstanding() {
 		h.numOutstanding--
 		if h.numOutstanding < 0 {
 			panic("negative number of outstanding packets")
 		}
 	}
-	h.packets[idx] = nil
+	h.setAt(idx, nil)
 	// clean up all skipped packets directly before this packet number
 	for idx > 0 {
 		idx--
-		p := h.packets[idx]
+		p := h.at(idx)
 		if p == nil || !p.skippedPacket {
 			break
 		}
-		h.packets[idx] = nil
+		h.setAt(idx, nil)
+		putPacket(p)
 	}
 	if idx == 0 {
 		h.cleanupStart()
 	}
-	if len(h.packets) > 0 && h.packets[0] == nil {
+	if h.length > 0 && h.ring[h.head] == nil {
 		panic("remove failed")
 	}
 	return nil
 }
 
-// getIndex gets the index of packet p in the packets slice.
+// getIndex gets the logical index of packet p in the ring.
 func (h *sentPacketHistory) getIndex(p protocol.PacketNumber) (int, bool) {
-	if len(h.packets) == 0 {
+	if h.length == 0 {
 		return 0, false
 	}
-	first := h.packets[0].PacketNumber
+	first := h.ring[h.head].PacketNumber
 	if p < first {
 		return 0, false
 	}
 	index := int(p - first)
-	if index > len(h.packets)-1 {
+	if index > h.length-1 {
 		return 0, false
 	}
 	return index, true
@@ -153,28 +188,23 @@ func (h *sentPacketHistory) HasOutstandingPackets() bool {
 	return h.numOutstanding > 0
 }
 
-// delete all nil entries at the beginning of the packets slice
+// delete all nil entries at the beginning of the ring in O(1) per nil entry.
 func (h *sentPacketHistory) cleanupStart() {
-	for i, p := range h.packets {
-		if p != nil {
-			// Compact to the front instead of reslicing with [i:], so the
-			// backing array keeps its full capacity and the next append
-			// doesn't reallocate (head-drift would otherwise exhaust cap).
-			// Iterate() is aware of this in-place compaction.
-			copy(h.packets, h.packets[i:])
-			clear(h.packets[len(h.packets)-i:])
-			h.packets = h.packets[:len(h.packets)-i]
-			return
-		}
+	mask := len(h.ring) - 1
+	for h.length > 0 && h.ring[h.head] == nil {
+		h.head = (h.head + 1) & mask
+		h.length--
 	}
-	h.packets = h.packets[:0]
+	if h.length == 0 {
+		h.head = 0
+	}
 }
 
 func (h *sentPacketHistory) LowestPacketNumber() protocol.PacketNumber {
-	if len(h.packets) == 0 {
+	if h.length == 0 {
 		return protocol.InvalidPacketNumber
 	}
-	return h.packets[0].PacketNumber
+	return h.ring[h.head].PacketNumber
 }
 
 func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
@@ -182,14 +212,14 @@ func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
 	if !ok {
 		return
 	}
-	p := h.packets[idx]
+	p := h.at(idx)
 	if p.outstanding() {
 		h.numOutstanding--
 		if h.numOutstanding < 0 {
 			panic("negative number of outstanding packets")
 		}
 	}
-	h.packets[idx] = nil
+	h.setAt(idx, nil)
 	if idx == 0 {
 		h.cleanupStart()
 	}

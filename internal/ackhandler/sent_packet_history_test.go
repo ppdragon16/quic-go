@@ -11,9 +11,9 @@ import (
 )
 
 func (h *sentPacketHistory) getPacketNumbers() []protocol.PacketNumber {
-	pns := make([]protocol.PacketNumber, 0, len(h.packets))
-	for _, p := range h.packets {
-		if p != nil && !p.skippedPacket {
+	pns := make([]protocol.PacketNumber, 0, h.length)
+	for i := 0; i < h.length; i++ {
+		if p := h.at(i); p != nil && !p.skippedPacket {
 			pns = append(pns, p.PacketNumber)
 		}
 	}
@@ -22,8 +22,8 @@ func (h *sentPacketHistory) getPacketNumbers() []protocol.PacketNumber {
 
 func (h *sentPacketHistory) getSkippedPacketNumbers() []protocol.PacketNumber {
 	var pns []protocol.PacketNumber
-	for _, p := range h.packets {
-		if p != nil && p.skippedPacket {
+	for i := 0; i < h.length; i++ {
+		if p := h.at(i); p != nil && p.skippedPacket {
 			pns = append(pns, p.PacketNumber)
 		}
 	}

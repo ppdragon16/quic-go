@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
 
 	utls "github.com/refraction-networking/utls"
@@ -52,6 +53,7 @@ func aeadAESGCMTLS13(key, nonceMask []byte) *xorNonceAEAD {
 
 	ret := &xorNonceAEAD{aead: aead}
 	copy(ret.nonceMask[:], nonceMask)
+	copy(ret.workNonce[:4], nonceMask[:4])
 	return ret
 }
 
@@ -66,6 +68,7 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) *xorNonceAEAD {
 
 	ret := &xorNonceAEAD{aead: aead}
 	copy(ret.nonceMask[:], nonceMask)
+	copy(ret.workNonce[:4], nonceMask[:4])
 	return ret
 }
 
@@ -73,6 +76,7 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) *xorNonceAEAD {
 // before each call.
 type xorNonceAEAD struct {
 	nonceMask [aeadNonceLength]byte
+	workNonce [aeadNonceLength]byte
 	aead      cipher.AEAD
 }
 
@@ -81,25 +85,13 @@ func (f *xorNonceAEAD) Overhead() int         { return f.aead.Overhead() }
 func (f *xorNonceAEAD) explicitNonceLen() int { return 0 }
 
 func (f *xorNonceAEAD) Seal(out, nonce, plaintext, additionalData []byte) []byte {
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
-	}
-	result := f.aead.Seal(out, f.nonceMask[:], plaintext, additionalData)
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
-	}
-
-	return result
+	v := binary.LittleEndian.Uint64(f.nonceMask[4:]) ^ binary.LittleEndian.Uint64(nonce)
+	binary.LittleEndian.PutUint64(f.workNonce[4:], v)
+	return f.aead.Seal(out, f.workNonce[:], plaintext, additionalData)
 }
 
 func (f *xorNonceAEAD) Open(out, nonce, ciphertext, additionalData []byte) ([]byte, error) {
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
-	}
-	result, err := f.aead.Open(out, f.nonceMask[:], ciphertext, additionalData)
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
-	}
-
-	return result, err
+	v := binary.LittleEndian.Uint64(f.nonceMask[4:]) ^ binary.LittleEndian.Uint64(nonce)
+	binary.LittleEndian.PutUint64(f.workNonce[4:], v)
+	return f.aead.Open(out, f.workNonce[:], ciphertext, additionalData)
 }

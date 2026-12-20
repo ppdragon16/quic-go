@@ -99,13 +99,19 @@ func (a *updatableAEAD) rollKeys() {
 	a.numRcvdWithCurrentKey = 0
 	a.numSentWithCurrentKey = 0
 	a.prevRcvAEAD = a.rcvAEAD
+	if a.nextRcvAEAD == nil {
+		a.nextRcvAEAD = createAEAD(a.suite, a.nextRcvTrafficSecret, a.version)
+	}
+	if a.nextSendAEAD == nil {
+		a.nextSendAEAD = createAEAD(a.suite, a.nextSendTrafficSecret, a.version)
+	}
 	a.rcvAEAD = a.nextRcvAEAD
 	a.sendAEAD = a.nextSendAEAD
+	a.nextRcvAEAD = nil
+	a.nextSendAEAD = nil
 
 	a.nextRcvTrafficSecret = a.getNextTrafficSecret(a.suite.Hash, a.nextRcvTrafficSecret)
 	a.nextSendTrafficSecret = a.getNextTrafficSecret(a.suite.Hash, a.nextSendTrafficSecret)
-	a.nextRcvAEAD = createAEAD(a.suite, a.nextRcvTrafficSecret, a.version)
-	a.nextSendAEAD = createAEAD(a.suite, a.nextSendTrafficSecret, a.version)
 }
 
 func (a *updatableAEAD) startKeyDropTimer(now time.Time) {
@@ -129,7 +135,7 @@ func (a *updatableAEAD) SetReadKey(suite *cipherSuite, trafficSecret []byte) {
 	}
 
 	a.nextRcvTrafficSecret = a.getNextTrafficSecret(suite.Hash, trafficSecret)
-	a.nextRcvAEAD = createAEAD(suite, a.nextRcvTrafficSecret, a.version)
+	a.nextRcvAEAD = nil
 }
 
 // SetWriteKey sets the write key.
@@ -143,7 +149,7 @@ func (a *updatableAEAD) SetWriteKey(suite *cipherSuite, trafficSecret []byte) {
 	}
 
 	a.nextSendTrafficSecret = a.getNextTrafficSecret(suite.Hash, trafficSecret)
-	a.nextSendAEAD = createAEAD(suite, a.nextSendTrafficSecret, a.version)
+	a.nextSendAEAD = nil
 }
 
 func (a *updatableAEAD) setAEADParameters(aead cipher.AEAD, suite *cipherSuite) {
@@ -200,7 +206,10 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime time.Time, pn protocol.Pac
 			}
 			return dec, err
 		}
-		// try opening the packet with the next key phase
+		// try opening the packet with the next key phase (lazily initialized)
+		if a.nextRcvAEAD == nil {
+			a.nextRcvAEAD = createAEAD(a.suite, a.nextRcvTrafficSecret, a.version)
+		}
 		dec, err := a.nextRcvAEAD.Open(dst, a.nonceBuf, src, ad)
 		if err != nil {
 			return nil, ErrDecryptionFailed

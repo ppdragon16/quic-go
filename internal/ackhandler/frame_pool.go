@@ -27,7 +27,7 @@ func PutFrames(frames []Frame) {
 	if cap(frames) == 0 || cap(frames) > frameSlicePoolMaxCap {
 		return
 	}
-	clear(frames[:cap(frames)])
+	clear(frames)
 	framesPool.Put(frames[:0])
 }
 
@@ -39,6 +39,6 @@ func PutStreamFrames(streamFrames []StreamFrame) {
 	if cap(streamFrames) == 0 || cap(streamFrames) > frameSlicePoolMaxCap {
 		return
 	}
-	clear(streamFrames[:cap(streamFrames)])
+	clear(streamFrames)
 	streamFramesPool.Put(streamFrames[:0])
 }

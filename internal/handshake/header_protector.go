@@ -5,10 +5,9 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 
 	utls "github.com/refraction-networking/utls"
-
-	"golang.org/x/crypto/chacha20"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
 )
@@ -81,9 +80,7 @@ func (p *aesHeaderProtector) apply(sample []byte, firstByte *byte, hdrBytes []by
 }
 
 type chachaHeaderProtector struct {
-	mask [5]byte
-
-	key          [32]byte
+	key          [8]uint32
 	isLongHeader bool
 }
 
@@ -95,7 +92,9 @@ func newChaChaHeaderProtector(suite *cipherSuite, trafficSecret []byte, isLongHe
 	p := &chachaHeaderProtector{
 		isLongHeader: isLongHeader,
 	}
-	copy(p.key[:], hpKey)
+	for i := range p.key {
+		p.key[i] = binary.LittleEndian.Uint32(hpKey[i*4:])
+	}
 	return p
 }
 
@@ -107,29 +106,84 @@ func (p *chachaHeaderProtector) EncryptHeader(sample []byte, firstByte *byte, hd
 	p.apply(sample, firstByte, hdrBytes)
 }
 
+// apply computes the first 5 bytes of RFC 8439 ChaCha20 keystream directly on
+// the stack with zero heap allocations (RFC 9001 section 5.4.4).
 func (p *chachaHeaderProtector) apply(sample []byte, firstByte *byte, hdrBytes []byte) {
 	if len(sample) != 16 {
 		panic("invalid sample size")
 	}
-	for i := 0; i < 5; i++ {
-		p.mask[i] = 0
-	}
-	cipher, err := chacha20.NewUnauthenticatedCipher(p.key[:], sample[4:])
-	if err != nil {
-		panic(err)
-	}
-	cipher.SetCounter(binary.LittleEndian.Uint32(sample[:4]))
-	cipher.XORKeyStream(p.mask[:], p.mask[:])
-	p.applyMask(firstByte, hdrBytes)
-}
 
-func (p *chachaHeaderProtector) applyMask(firstByte *byte, hdrBytes []byte) {
+	const (
+		c0 uint32 = 0x61707865
+		c1 uint32 = 0x3320646e
+		c2 uint32 = 0x79622d32
+		c3 uint32 = 0x6b206574
+	)
+
+	x0, x1, x2, x3 := c0, c1, c2, c3
+	x4, x5, x6, x7 := p.key[0], p.key[1], p.key[2], p.key[3]
+	x8, x9, x10, x11 := p.key[4], p.key[5], p.key[6], p.key[7]
+	x12 := binary.LittleEndian.Uint32(sample[0:4])
+	x13 := binary.LittleEndian.Uint32(sample[4:8])
+	x14 := binary.LittleEndian.Uint32(sample[8:12])
+	x15 := binary.LittleEndian.Uint32(sample[12:16])
+
+	for range 10 {
+		// Column rounds
+		x0 += x4; x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12; x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4; x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12; x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5; x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13; x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5; x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13; x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6; x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14; x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6; x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14; x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7; x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15; x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7; x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15; x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds
+		x0 += x5; x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15; x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5; x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15; x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6; x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12; x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6; x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12; x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7; x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13; x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7; x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13; x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4; x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14; x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4; x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14; x4 = bits.RotateLeft32(x4^x9, 7)
+	}
+
+	w0 := x0 + c0
+	w1 := x1 + c1
+	var mask [5]byte
+	binary.LittleEndian.PutUint32(mask[0:4], w0)
+	mask[4] = byte(w1)
+
 	if p.isLongHeader {
-		*firstByte ^= p.mask[0] & 0xf
+		*firstByte ^= mask[0] & 0xf
 	} else {
-		*firstByte ^= p.mask[0] & 0x1f
+		*firstByte ^= mask[0] & 0x1f
 	}
 	for i := range hdrBytes {
-		hdrBytes[i] ^= p.mask[i+1]
+		hdrBytes[i] ^= mask[i+1]
 	}
 }

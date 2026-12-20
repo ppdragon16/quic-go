@@ -829,7 +829,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 		utils.DefaultLogger,
 		nil,
 	)
-	sph.congestion = cong
+	sph.setCongestionControl(cong)
 
 	var packets packetTracker
 	// Send the first 5 packets: not congestion-limited, not pacing-limited.
@@ -1025,7 +1025,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 		nil,
 	)
 	sph.ecnTracker = ecnHandler
-	sph.congestion = cong
+	sph.setCongestionControl(cong)
 
 	// ECN marks on non-1-RTT packets are ignored
 	sph.SentPacket(time.Now(), sph.PopPacketNumber(protocol.EncryptionInitial), protocol.InvalidPacketNumber, nil, nil, protocol.EncryptionInitial, protocol.ECT1, 1200, false, false)
