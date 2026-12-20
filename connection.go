@@ -553,7 +553,12 @@ func (s *connection) run() error {
 	}
 
 	var sendQueueAvailable <-chan struct{}
-	var now time.Time
+	// timerNow is only populated when HandleFired() just sampled time.Now()
+	// on an early wakeup and immediately loops back to re-arm the timer.
+	// After loss detection / triggerSending, timerNow is left zero so an actual
+	// underlying timer reset uses a fresh time.Until(deadline) instead of a
+	// stale pre-send timestamp.
+	var timerNow time.Time
 	var rxBatch [32]receivedPacket
 
 runLoop:
@@ -568,9 +573,10 @@ runLoop:
 		default:
 		}
 
-		s.maybeResetTimer(now)
-		now = time.Time{}
+		s.maybeResetTimer(timerNow)
+		timerNow = time.Time{}
 
+		var now time.Time
 		var processedUndecryptablePacket bool
 		if len(s.undecryptablePacketsToProcess) > 0 {
 			queue := s.undecryptablePacketsToProcess
@@ -596,6 +602,7 @@ runLoop:
 				var early bool
 				now, early = s.timer.HandleFired()
 				if early {
+					timerNow = now
 					continue
 				}
 				// We do all the interesting stuff after the switch statement, so
