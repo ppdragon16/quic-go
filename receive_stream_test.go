@@ -635,3 +635,29 @@ func TestReceiveStreamConcurrentReads(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(6), bytesRead)
 	require.Equal(t, int32(1), numCompleted.Load())
 }
+
+func TestReceiveStreamDeadlineTimerStoppedOnSubsequentReads(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	str := newReceiveStream(42, nil, mockFC)
+	mockFC.EXPECT().UpdateHighestReceived(gomock.Any(), false, gomock.Any()).AnyTimes()
+	mockFC.EXPECT().AddBytesRead(gomock.Any()).AnyTimes()
+
+	require.NoError(t, str.SetReadDeadline(time.Now().Add(time.Minute)))
+
+	for i := range 2 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 3)
+			n, err := str.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, 3, n)
+		}()
+		require.Eventually(t, func() bool { return str.readWaiting.Load() }, time.Second, time.Millisecond)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: protocol.ByteCount(i * 3), Data: []byte("abc")}, time.Now()))
+		<-done
+		require.NotNil(t, str.deadlineTimer)
+		require.True(t, str.deadlineTimer.Deadline().IsZero(), "deadlineTimer remained armed after read %d", i+1)
+	}
+}

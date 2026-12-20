@@ -164,19 +164,19 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			}
 
 			deadline := s.deadline
-			if !deadline.IsZero() {
-				if !time.Now().Before(deadline) {
-					return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, errDeadline
-				}
-				if s.deadlineTimer == nil {
-					s.deadlineTimer = utils.NewTimer()
-					defer s.deadlineTimer.Stop()
-				}
-				s.deadlineTimer.Reset(deadline)
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, errDeadline
 			}
 
 			if s.currentFrame != nil || s.currentFrameIsLast {
 				break
+			}
+
+			if !deadline.IsZero() {
+				if s.deadlineTimer == nil {
+					s.deadlineTimer = utils.NewTimer()
+				}
+				s.deadlineTimer.Reset(deadline)
 			}
 
 			s.readWaiting.Store(true)
@@ -186,6 +186,7 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			} else {
 				select {
 				case <-s.readChan:
+					s.deadlineTimer.Stop()
 				case <-s.deadlineTimer.Chan():
 					s.deadlineTimer.SetRead()
 				}

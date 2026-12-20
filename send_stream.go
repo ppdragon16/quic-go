@@ -210,19 +210,18 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		} else {
 			bytesWritten = len(p) - len(s.dataForWriting)
 			deadline = s.deadline
-			if !deadline.IsZero() {
-				if !time.Now().Before(deadline) {
-					s.dataForWriting = nil
-					return false, bytesWritten, errDeadline
-				}
-				if s.deadlineTimer == nil {
-					s.deadlineTimer = utils.NewTimer()
-					defer s.deadlineTimer.Stop()
-				}
-				s.deadlineTimer.Reset(deadline)
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				s.dataForWriting = nil
+				return false, bytesWritten, errDeadline
 			}
 			if s.dataForWriting == nil || s.finalError != nil {
 				break
+			}
+			if !deadline.IsZero() {
+				if s.deadlineTimer == nil {
+					s.deadlineTimer = utils.NewTimer()
+				}
+				s.deadlineTimer.Reset(deadline)
 			}
 		}
 
@@ -240,6 +239,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		} else {
 			select {
 			case <-s.writeChan:
+				s.deadlineTimer.Stop()
 			case <-s.deadlineTimer.Chan():
 				s.deadlineTimer.SetRead()
 			}

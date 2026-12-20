@@ -1032,3 +1032,42 @@ func TestSendStreamRetransmitDataUntilAcknowledged(t *testing.T) {
 	}
 	require.Equal(t, data, received)
 }
+
+func TestSendStreamDeadlineTimerStoppedOnSubsequentWrites(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockSender := NewMockStreamSender(mockCtrl)
+	mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+	str := newSendStream(context.Background(), 42, mockSender, mockFC)
+	mockSender.EXPECT().onHasStreamData(protocol.StreamID(42), str).AnyTimes()
+	mockFC.EXPECT().SendWindowSize().Return(protocol.MaxByteCount).AnyTimes()
+	mockFC.EXPECT().AddBytesSent(gomock.Any()).AnyTimes()
+
+	require.NoError(t, str.SetWriteDeadline(time.Now().Add(time.Minute)))
+	payload := make([]byte, protocol.MaxPacketBufferSize+16)
+
+	for i := range 2 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			n, err := str.Write(payload)
+			require.NoError(t, err)
+			require.Equal(t, len(payload), n)
+		}()
+		require.Eventually(t, func() bool {
+			f, _, _ := str.popStreamFrame(protocol.MaxPacketBufferSize, protocol.Version1)
+			return f.Frame != nil
+		}, time.Second, time.Millisecond)
+		for {
+			select {
+			case <-done:
+				goto written
+			default:
+				str.popStreamFrame(protocol.MaxPacketBufferSize, protocol.Version1)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	written:
+		require.NotNil(t, str.deadlineTimer)
+		require.True(t, str.deadlineTimer.Deadline().IsZero(), "deadlineTimer remained armed after write %d", i+1)
+	}
+}
