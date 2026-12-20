@@ -433,7 +433,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		putPacket(p)
 	}
 
-	if cex, ok := h.congestion.(congestion.SendAlgorithmEx); ok &&
+	if cex, ok := cc.(congestion.SendAlgorithmEx); ok &&
 		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
 		// A controller rebuilds its in-flight count as priorInFlight minus the
 		// reported bytes. Path MTU probes left in-flight without being
@@ -762,8 +762,17 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 			h.tracer.LossTimerExpired(logging.TimerTypeACK, encLevel)
 		}
 		// Early retransmit or time loss detection
-		_, err := h.detectLostPackets(now, encLevel)
-		return err
+		priorInFlight := h.bytesInFlight
+		probeBytesLost, err := h.detectLostPackets(now, encLevel)
+		if err != nil {
+			return err
+		}
+		if len(h.lostPacketsInfo) != 0 {
+			if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok {
+				cex.OnCongestionEventEx(priorInFlight-probeBytesLost, now, nil, h.lostPacketsInfo)
+			}
+		}
+		return nil
 	}
 
 	// PTO

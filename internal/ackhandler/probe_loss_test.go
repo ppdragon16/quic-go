@@ -4,6 +4,7 @@ package ackhandler
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,4 +123,76 @@ func TestProbeLossIsNotReportedAsCongestion(t *testing.T) {
 			t.Fatalf("probe %d reached OnCongestionEvent", probe)
 		}
 	}
+}
+
+func TestTimeBasedLossCallsOnCongestionEventEx(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newSentPacketHandler(0, 1200, &utils.RTTStats{}, true, false, protocol.PerspectiveServer, nil, utils.DefaultLogger, nil)
+	h.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
+	h.DropPackets(protocol.EncryptionInitial, now)
+	h.DropPackets(protocol.EncryptionHandshake, now)
+	cc := &recordingCC{}
+	h.SetCongestionControl(cc)
+
+	// Send two packets and ack only the second one: pn0 is below the
+	// reordering threshold (gap=1 < 3), so it arms the time-based loss timer.
+	pn0 := h.PopPacketNumber(protocol.Encryption1RTT)
+	h.SentPacket(now, pn0, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+	pn1 := h.PopPacketNumber(protocol.Encryption1RTT)
+	h.SentPacket(now.Add(1*time.Millisecond), pn1, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+
+	// RTT = 20ms, lossDelay = 9/8 * 20ms = 22.5ms > 21ms elapsed since pn0,
+	// so pn0 stays in-flight and arms the time-based loss timer.
+	if _, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pn1)}, protocol.Encryption1RTT, now.Add(21*time.Millisecond)); err != nil {
+		t.Fatalf("ReceivedAck: %v", err)
+	}
+	if len(cc.events) != 1 {
+		t.Fatalf("events after ack = %d, want 1", len(cc.events))
+	}
+
+	lossTime := h.GetLossDetectionTimeout()
+	if lossTime.IsZero() {
+		t.Fatal("expected time-based loss timer to be armed")
+	}
+	if err := h.OnLossDetectionTimeout(lossTime); err != nil {
+		t.Fatalf("OnLossDetectionTimeout: %v", err)
+	}
+	if len(cc.events) != 2 {
+		t.Fatalf("events after loss timeout = %d, want 2", len(cc.events))
+	}
+	ev := cc.events[1]
+	if len(ev.acked) != 0 {
+		t.Fatalf("timeout event acked = %v, want empty", ev.acked)
+	}
+	if len(ev.lost) != 1 || protocol.PacketNumber(ev.lost[0].PacketNumber) != pn0 {
+		t.Fatalf("timeout event lost = %v, want [%d]", ev.lost, pn0)
+	}
+	if got, want := ev.controllerInFlight(), congestionExt.ByteCount(h.bytesInFlight); got != want {
+		t.Fatalf("controller in-flight = %d, handler = %d", got, want)
+	}
+}
+
+func TestReceivedAckConcurrentSetCongestionControl(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := newSentPacketHandler(0, 1200, &utils.RTTStats{}, true, false, protocol.PerspectiveServer, nil, utils.DefaultLogger, nil)
+	h.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
+	h.DropPackets(protocol.EncryptionInitial, now)
+	h.DropPackets(protocol.EncryptionHandshake, now)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			h.SetCongestionControl(&recordingCC{})
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		pn := h.PopPacketNumber(protocol.Encryption1RTT)
+		h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+		if _, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pn)}, protocol.Encryption1RTT, now.Add(time.Millisecond)); err != nil {
+			t.Fatalf("ReceivedAck: %v", err)
+		}
+	}
+	wg.Wait()
 }
