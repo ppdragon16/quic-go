@@ -366,3 +366,34 @@ func TestAppendECNMsgs(t *testing.T) {
 		require.Equal(t, protocol.ECNCE.ToHeaderBits(), body[0])
 	}
 }
+
+func TestMarshalSockaddrReuseClearsStaleBytes(t *testing.T) {
+	var buf [28]byte
+	// Seed with non-zero bytes to simulate reuse from a prior send.
+	for i := range buf {
+		buf[i] = 0xaa
+	}
+
+	v4 := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 443}
+	n, err := marshalSockaddr(buf[:], v4, true)
+	require.NoError(t, err)
+	require.Equal(t, 16, n)
+	require.Equal(t, []byte{192, 0, 2, 10}, buf[4:8])
+	require.Equal(t, make([]byte, 8), buf[8:16], "sin_zero must be cleared on IPv4 reuse")
+
+	// Reusing the same buffer for IPv6 must zero sin6_flowinfo (bytes 4..8),
+	// which previously held the IPv4 address.
+	v6 := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 8443}
+	n, err = marshalSockaddr(buf[:], v6, false)
+	require.NoError(t, err)
+	require.Equal(t, 28, n)
+	require.Equal(t, make([]byte, 4), buf[4:8], "sin6_flowinfo must be cleared after IPv4 reuse")
+	require.Equal(t, []byte(v6.IP.To16()), buf[8:24])
+
+	// Reusing again for IPv4 must clear sin_zero (bytes 8..16), which previously
+	// held the first half of the IPv6 address.
+	n, err = marshalSockaddr(buf[:], v4, true)
+	require.NoError(t, err)
+	require.Equal(t, 16, n)
+	require.Equal(t, make([]byte, 8), buf[8:16], "sin_zero must be cleared after IPv6 reuse")
+}

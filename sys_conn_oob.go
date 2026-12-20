@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -321,21 +322,41 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	// performs via net.ipToSockaddr, and the per-send closure allocation of a
 	// RawConn.Write callback.
 	op := sendmsgOpPool.Get().(*sendmsgOp)
-	defer sendmsgOpPool.Put(op)
 	op.p = b
 	op.oob = oob
 	var err error
 	if op.salen, err = marshalSockaddr(op.saBuf[:], udpAddr, isIPv4); err != nil {
+		op.p = nil
+		op.oob = nil
+		sendmsgOpPool.Put(op)
 		return 0, err
 	}
 	if err = c.rawConn.Write(op.fn); err != nil {
 		op.p = nil
 		op.oob = nil
-		return op.n, err
+		op.n = 0
+		op.err = nil
+		sendmsgOpPool.Put(op)
+		return 0, err
 	}
+	n, serr := op.n, op.err
 	op.p = nil
 	op.oob = nil
-	return op.n, op.err
+	op.n = 0
+	op.err = nil
+	sendmsgOpPool.Put(op)
+	return n, serr
+}
+
+const hasSockaddrLen = runtime.GOOS == "darwin" || runtime.GOOS == "freebsd"
+
+func putSockaddrHeader(buf []byte, saLen, family uint8) {
+	if hasSockaddrLen {
+		buf[0] = saLen
+		buf[1] = family
+		return
+	}
+	binary.NativeEndian.PutUint16(buf[0:2], uint16(family))
 }
 
 // marshalSockaddr marshals addr into buf as a raw sockaddr (sockaddr_in for
@@ -347,9 +368,10 @@ func marshalSockaddr(buf []byte, addr *net.UDPAddr, isIPv4 bool) (int, error) {
 	if isIPv4 {
 		ip4 := addr.IP.To4()
 		// sockaddr_in: family + port + addr + 8 bytes of zero padding.
-		binary.NativeEndian.PutUint16(buf[0:2], syscall.AF_INET)
+		putSockaddrHeader(buf[0:2], 16, syscall.AF_INET)
 		binary.BigEndian.PutUint16(buf[2:4], uint16(addr.Port))
 		copy(buf[4:8], ip4)
+		clear(buf[8:16])
 		return 16, nil
 	}
 	ip6 := addr.IP.To16()
@@ -365,9 +387,9 @@ func marshalSockaddr(buf []byte, addr *net.UDPAddr, isIPv4 bool) (int, error) {
 		zoneID = uint32(ifi.Index)
 	}
 	// sockaddr_in6: family + port + flowinfo + addr + scope_id.
-	binary.NativeEndian.PutUint16(buf[0:2], syscall.AF_INET6)
+	putSockaddrHeader(buf[0:2], 28, syscall.AF_INET6)
 	binary.BigEndian.PutUint16(buf[2:4], uint16(addr.Port))
-	// flowinfo (buf[4:8]) stays zero.
+	clear(buf[4:8]) // flowinfo must be zeroed when reusing a buffer from IPv4
 	copy(buf[8:24], ip6)
 	binary.NativeEndian.PutUint32(buf[24:28], zoneID)
 	return 28, nil
