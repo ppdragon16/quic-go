@@ -81,7 +81,7 @@ func TestProbeLossIsNotReportedAsCongestion(t *testing.T) {
 	send := func(size protocol.ByteCount, probe bool) protocol.PacketNumber {
 		pn := h.PopPacketNumber(protocol.Encryption1RTT)
 		h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil,
-			[]Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, size, probe)
+			[]Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, size, probe, true)
 		return pn
 	}
 

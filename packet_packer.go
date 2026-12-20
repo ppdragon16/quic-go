@@ -79,7 +79,9 @@ type shortHeaderPacket struct {
 	KeyPhase        protocol.KeyPhaseBit
 }
 
-func (p *shortHeaderPacket) IsAckEliciting() bool { return p.AckEliciting }
+func (p *shortHeaderPacket) IsAckEliciting() bool {
+	return p.AckEliciting || len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames)
+}
 
 type coalescedPacket struct {
 	buffer         *packetBuffer
@@ -106,7 +108,9 @@ func (p *longHeaderPacket) EncryptionLevel() protocol.EncryptionLevel {
 	}
 }
 
-func (p *longHeaderPacket) IsAckEliciting() bool { return ackhandler.HasAckElicitingFrames(p.frames) }
+func (p *longHeaderPacket) IsAckEliciting() bool {
+	return len(p.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.frames)
+}
 
 type packetNumberManager interface {
 	PeekPacketNumber(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen)
@@ -1002,7 +1006,7 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 	// The ack-eliciting flag must be derived before the datagram is pooled:
 	// it no longer rides in the retained frame list, and it is the one
 	// property of a DATAGRAM frame the sent-packet history still needs.
-	pl.ackEliciting = pl.datagram != nil || ackhandler.HasAckElicitingFrames(pl.frames)
+	pl.ackEliciting = pl.datagram != nil || len(pl.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(pl.frames)
 	for _, f := range pl.frames {
 		var err error
 		raw, err = f.Frame.Append(raw, v)

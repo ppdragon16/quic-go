@@ -290,6 +290,7 @@ func (h *sentPacketHandler) SentPacket(
 	ecn protocol.ECN,
 	size protocol.ByteCount,
 	isPathMTUProbePacket bool,
+	isAckEliciting bool,
 ) {
 	h.bytesSent += size
 
@@ -301,7 +302,7 @@ func (h *sentPacketHandler) SentPacket(
 	}
 
 	pnSpace.largestSent = pn
-	isAckEliciting := len(streamFrames) > 0 || len(frames) > 0
+	isAckEliciting = isAckEliciting || len(streamFrames) > 0 || len(frames) > 0
 
 	if isAckEliciting {
 		pnSpace.lastAckElicitingPacketTime = t

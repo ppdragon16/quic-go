@@ -585,8 +585,28 @@ func TestPackDatagramFrames(t *testing.T) {
 	require.Empty(t, p.Frames)
 	// A datagram-only packet must still be treated as ack-eliciting.
 	require.True(t, p.AckEliciting)
+	require.True(t, p.IsAckEliciting())
 	require.Contains(t, string(buffer.Data), "foobar")
 	require.Nil(t, tp.datagramQueue.Peek()) // consumed by the packer
+}
+
+func TestPackStreamOnlyPacketIsAckEliciting(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(0x42), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(0x42))
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+	tp.framer.EXPECT().HasData().Return(true)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), false)
+	f := &wire.StreamFrame{StreamID: 4, Data: []byte("hello")}
+	expectAppendFrames(tp.framer, nil, []ackhandler.StreamFrame{{Frame: f}})
+	buffer := getPacketBuffer()
+	p, err := tp.packer.AppendPacket(buffer, protocol.MaxByteCount, time.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Empty(t, p.Frames)
+	require.Len(t, p.StreamFrames, 1)
+	require.True(t, p.AckEliciting)
+	require.True(t, p.IsAckEliciting())
 }
 
 func TestPackLargeDatagramFrame(t *testing.T) {

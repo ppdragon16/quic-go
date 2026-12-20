@@ -2238,7 +2238,8 @@ func (s *connection) appendOneShortHeaderPacket(buf *packetBuffer, maxSize proto
 }
 
 func (s *connection) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, now time.Time) {
-	if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && (len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames)) {
+	isAckEliciting := p.IsAckEliciting()
+	if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && isAckEliciting {
 		s.firstAckElicitingPacketAfterIdleSentTime = now
 	}
 
@@ -2246,21 +2247,22 @@ func (s *connection) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn pr
 	if p.Ack != nil {
 		largestAcked = p.Ack.LargestAcked()
 	}
-	s.sentPacketHandler.SentPacket(now, p.PacketNumber, largestAcked, p.StreamFrames, p.Frames, protocol.Encryption1RTT, ecn, p.Length, p.IsPathMTUProbePacket)
+	s.sentPacketHandler.SentPacket(now, p.PacketNumber, largestAcked, p.StreamFrames, p.Frames, protocol.Encryption1RTT, ecn, p.Length, p.IsPathMTUProbePacket, isAckEliciting)
 	s.connIDManager.SentPacket()
 }
 
 func (s *connection) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.ECN, now time.Time) error {
 	s.logCoalescedPacket(packet, ecn)
 	for _, p := range packet.longHdrPackets {
-		if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
+		isAckEliciting := p.IsAckEliciting()
+		if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && isAckEliciting {
 			s.firstAckElicitingPacketAfterIdleSentTime = now
 		}
 		largestAcked := protocol.InvalidPacketNumber
 		if p.ack != nil {
 			largestAcked = p.ack.LargestAcked()
 		}
-		s.sentPacketHandler.SentPacket(now, p.header.PacketNumber, largestAcked, p.streamFrames, p.frames, p.EncryptionLevel(), ecn, p.length, false)
+		s.sentPacketHandler.SentPacket(now, p.header.PacketNumber, largestAcked, p.streamFrames, p.frames, p.EncryptionLevel(), ecn, p.length, false, isAckEliciting)
 		if s.perspective == protocol.PerspectiveClient && p.EncryptionLevel() == protocol.EncryptionHandshake &&
 			!s.droppedInitialKeys {
 			// On the client side, Initial keys are dropped as soon as the first Handshake packet is sent.
@@ -2271,14 +2273,15 @@ func (s *connection) sendPackedCoalescedPacket(packet *coalescedPacket, ecn prot
 		}
 	}
 	if p := packet.shortHdrPacket; p != nil {
-		if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
+		isAckEliciting := p.IsAckEliciting()
+		if s.firstAckElicitingPacketAfterIdleSentTime.IsZero() && isAckEliciting {
 			s.firstAckElicitingPacketAfterIdleSentTime = now
 		}
 		largestAcked := protocol.InvalidPacketNumber
 		if p.Ack != nil {
 			largestAcked = p.Ack.LargestAcked()
 		}
-		s.sentPacketHandler.SentPacket(now, p.PacketNumber, largestAcked, p.StreamFrames, p.Frames, protocol.Encryption1RTT, ecn, p.Length, p.IsPathMTUProbePacket)
+		s.sentPacketHandler.SentPacket(now, p.PacketNumber, largestAcked, p.StreamFrames, p.Frames, protocol.Encryption1RTT, ecn, p.Length, p.IsPathMTUProbePacket, isAckEliciting)
 	}
 	s.connIDManager.SentPacket()
 	s.sendQueue.Send(packet.buffer, 0, ecn)
