@@ -14,16 +14,31 @@ var (
 
 // frameSlicePoolMax caps how many slices each frame pool retains. This is a
 // per-process bound shared by all connections, reached only under load.
-const frameSlicePoolMax = 4096
+const (
+	frameSlicePoolMax    = 4096
+	frameSlicePoolMaxCap = 64
+)
 
 // GetFrames returns a zero-length slice with capacity for a few control frames.
 func GetFrames() []Frame { return framesPool.Get()[:0] }
 
 // PutFrames returns frames to the pool. It must not be used afterwards.
-func PutFrames(frames []Frame) { framesPool.Put(frames[:0]) }
+func PutFrames(frames []Frame) {
+	if cap(frames) == 0 || cap(frames) > frameSlicePoolMaxCap {
+		return
+	}
+	clear(frames[:cap(frames)])
+	framesPool.Put(frames[:0])
+}
 
 // GetStreamFrames returns a zero-length slice with capacity for a few stream frames.
 func GetStreamFrames() []StreamFrame { return streamFramesPool.Get()[:0] }
 
 // PutStreamFrames returns streamFrames to the pool. It must not be used afterwards.
-func PutStreamFrames(streamFrames []StreamFrame) { streamFramesPool.Put(streamFrames[:0]) }
+func PutStreamFrames(streamFrames []StreamFrame) {
+	if cap(streamFrames) == 0 || cap(streamFrames) > frameSlicePoolMaxCap {
+		return
+	}
+	clear(streamFrames[:cap(streamFrames)])
+	streamFramesPool.Put(streamFrames[:0])
+}

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/quic-go/internal/utils"
+	"github.com/daeuniverse/quic-go/internal/wire"
 )
 
 // The packet pool must survive a GC: sync.Pool was emptied at every cycle,
@@ -60,5 +61,59 @@ func TestPacketPoolIsBounded(t *testing.T) {
 	}
 	if p.Get() == nil {
 		t.Fatal("Get returned nil after over-Put")
+	}
+}
+
+func TestPutFramesRejectsNilOversizedAndClearsPointers(t *testing.T) {
+	// Putting nil or zero-cap slices must not poison the pools.
+	for i := 0; i < 16; i++ {
+		PutFrames(nil)
+		PutFrames([]Frame{})
+		PutStreamFrames(nil)
+		PutStreamFrames([]StreamFrame{})
+	}
+	if fs := GetFrames(); cap(fs) == 0 {
+		t.Fatal("framesPool returned a cap-0 slice after PutFrames(nil)")
+	} else {
+		PutFrames(fs)
+	}
+	if sfs := GetStreamFrames(); cap(sfs) == 0 {
+		t.Fatal("streamFramesPool returned a cap-0 slice after PutStreamFrames(nil)")
+	} else {
+		PutStreamFrames(sfs)
+	}
+
+	// Oversized slices must be dropped rather than retained indefinitely.
+	bigF := make([]Frame, 0, frameSlicePoolMaxCap+1)
+	PutFrames(bigF)
+	if got := GetFrames(); cap(got) > frameSlicePoolMaxCap {
+		t.Fatalf("framesPool retained oversized slice with cap %d", cap(got))
+	} else {
+		PutFrames(got)
+	}
+	bigSF := make([]StreamFrame, 0, frameSlicePoolMaxCap+1)
+	PutStreamFrames(bigSF)
+	if got := GetStreamFrames(); cap(got) > frameSlicePoolMaxCap {
+		t.Fatalf("streamFramesPool retained oversized slice with cap %d", cap(got))
+	} else {
+		PutStreamFrames(got)
+	}
+
+	// Returned slices must have their backing elements zeroed so closed
+	// stream/connection graphs are not pinned in the GC-surviving pool.
+	fs := GetFrames()
+	fs = append(fs, Frame{Frame: &wire.PingFrame{}})
+	backingF := fs[:1]
+	PutFrames(fs)
+	if backingF[0].Frame != nil || backingF[0].Handler != nil {
+		t.Fatal("PutFrames retained non-nil element pointers")
+	}
+
+	sfs := GetStreamFrames()
+	sfs = append(sfs, StreamFrame{Frame: &wire.StreamFrame{}})
+	backingSF := sfs[:1]
+	PutStreamFrames(sfs)
+	if backingSF[0].Frame != nil || backingSF[0].Handler != nil {
+		t.Fatal("PutStreamFrames retained non-nil element pointers")
 	}
 }

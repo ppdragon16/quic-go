@@ -239,7 +239,6 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now t
 			for _, f := range p.StreamFrames {
 				f.Frame.PutBack()
 			}
-			p.StreamFrames = nil
 			putPacket(p)
 			return true, nil
 		})
@@ -929,6 +928,7 @@ func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) 
 	pnSpace.history.DeclareLost(p.PacketNumber)
 	h.removeFromBytesInFlight(p)
 	h.queueFramesForRetransmission(p)
+	putPacket(p)
 	return true
 }
 
@@ -953,6 +953,8 @@ func (h *sentPacketHandler) queueFramesForRetransmission(p *packet) {
 			f.Handler.OnLost(f.Frame)
 		}
 	}
+	PutStreamFrames(p.StreamFrames)
+	PutFrames(p.Frames)
 	p.StreamFrames = nil
 	p.Frames = nil
 }
