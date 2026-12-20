@@ -4,10 +4,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
-	"os"
 	"runtime/debug"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -437,84 +434,48 @@ func PacketBufferPoolStats() (buffer, large, addr PoolStats) {
 	return getBufferPool().stats(), getLargeBufferPool().stats(), PoolStats{}
 }
 
-// computePacketBufferBudget derives the per-ring byte budget for bufferPool
-// and largeBufferPool from the tightest available memory limit: an explicit
-// QUIC_PACKET_BUFFER_BUDGET_MB override, then the minimum of GOMEMLIMIT,
-// cgroup v2/v1 limits, and /proc/meminfo MemTotal.
+var configuredPacketBufferBudget atomic.Int64
+
+// SetPacketBufferByteBudget overrides the per-ring byte budget for
+// bufferPool and largeBufferPool. Call this at startup before the first QUIC
+// packet buffer is acquired (e.g. from the host application's init). Values
+// are clamped to [minPacketBufferByteBudget, maxPacketBufferByteBudget];
+// non-positive values are ignored.
+func SetPacketBufferByteBudget(bytes int) {
+	if bytes <= 0 {
+		return
+	}
+	configuredPacketBufferBudget.Store(int64(clampPacketBufferBudget(bytes)))
+}
+
+func clampPacketBufferBudget(bytes int) int {
+	if bytes < minPacketBufferByteBudget {
+		return minPacketBufferByteBudget
+	}
+	if bytes > maxPacketBufferByteBudget {
+		return maxPacketBufferByteBudget
+	}
+	return bytes
+}
+
+// computePacketBufferBudget returns the per-ring byte budget for bufferPool
+// and largeBufferPool: an explicit SetPacketBufferByteBudget override if set,
+// otherwise derived from GOMEMLIMIT (if configured), or maxPacketBufferByteBudget.
 func computePacketBufferBudget() int {
-	if v := os.Getenv("QUIC_PACKET_BUFFER_BUDGET_MB"); v != "" {
-		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
-			return int(mb << 20)
-		}
+	if v := configuredPacketBufferBudget.Load(); v > 0 {
+		return int(v)
 	}
-	lim := int64(math.MaxInt64)
-	if v := debug.SetMemoryLimit(-1); v > 0 && v < lim {
-		lim = v
+	if lim := debug.SetMemoryLimit(-1); lim > 0 {
+		return computePacketBufferBudgetForLimit(lim)
 	}
-	for _, path := range []string{
-		"/sys/fs/cgroup/memory.max",                   // cgroup v2
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes", // cgroup v1
-	} {
-		if m := readCgroupMemoryLimit(path); m > 0 && m < lim {
-			lim = m
-		}
-	}
-	if m := readProcMemTotal(); m > 0 && m < lim {
-		lim = m
-	}
-	return computePacketBufferBudgetForLimit(lim)
+	return maxPacketBufferByteBudget
 }
 
 func computePacketBufferBudgetForLimit(lim int64) int {
 	if lim <= 0 || lim == math.MaxInt64 {
 		return maxPacketBufferByteBudget
 	}
-	b := lim / packetBufferBudgetDivisor
-	if b < minPacketBufferByteBudget {
-		return minPacketBufferByteBudget
-	}
-	if b > maxPacketBufferByteBudget {
-		return maxPacketBufferByteBudget
-	}
-	return int(b)
-}
-
-func readCgroupMemoryLimit(path string) int64 {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	s := strings.TrimSpace(string(data))
-	if s == "" || s == "max" {
-		return 0
-	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v <= 0 || v >= 1<<60 {
-		return 0
-	}
-	return v
-}
-
-func readProcMemTotal() int64 {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if !strings.HasPrefix(line, "MemTotal:") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return 0
-		}
-		kb, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil || kb <= 0 {
-			return 0
-		}
-		return kb << 10
-	}
-	return 0
+	return clampPacketBufferBudget(int(lim / packetBufferBudgetDivisor))
 }
 
 // ringCapacity returns the ring capacity for a buffer of bufSize bytes given

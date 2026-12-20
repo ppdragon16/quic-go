@@ -67,4 +67,16 @@ func TestPacketBufferBudgetScaling(t *testing.T) {
 	require.Equal(t, maxPacketBufferByteBudget, b1G)
 	require.Equal(t, 4096, ringCapacity(protocol.MaxPacketBufferSize, b1G))
 	require.Equal(t, 256, ringCapacity(protocol.MaxLargePacketBufferSize, b1G))
+
+	// Explicit SetPacketBufferByteBudget overrides and clamps cleanly.
+	prev := configuredPacketBufferBudget.Load()
+	defer configuredPacketBufferBudget.Store(prev)
+	SetPacketBufferByteBudget(2 << 20)
+	require.Equal(t, 2<<20, computePacketBufferBudget())
+	SetPacketBufferByteBudget(64 << 10) // below floor -> clamped to 1 MiB
+	require.Equal(t, minPacketBufferByteBudget, computePacketBufferBudget())
+	SetPacketBufferByteBudget(64 << 20) // above ceiling -> clamped to 8 MiB
+	require.Equal(t, maxPacketBufferByteBudget, computePacketBufferBudget())
+	SetPacketBufferByteBudget(0) // ignored
+	require.Equal(t, maxPacketBufferByteBudget, computePacketBufferBudget())
 }
