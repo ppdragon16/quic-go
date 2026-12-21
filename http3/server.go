@@ -660,9 +660,10 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	var ufh unknownFrameHandlerFunc
 	if s.StreamHijacker != nil {
 		ufh = func(ft FrameType, e error) (processed bool, err error) {
+			id, _ := conn.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
 			return s.StreamHijacker(
 				ft,
-				conn.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID),
+				id,
 				str,
 				e,
 			)

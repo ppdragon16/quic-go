@@ -96,6 +96,9 @@ func (s *stream) Read(b []byte) (int, error) {
 				s.parsedTrailer = true
 				if s.conn.perspective == protocol.PerspectiveServer {
 					if _, err := io.CopyN(io.Discard, s.Stream, int64(f.Length)); err != nil {
+						if errors.Is(err, io.EOF) {
+							return 0, io.ErrUnexpectedEOF
+						}
 						return 0, err
 					}
 					continue
@@ -118,6 +121,9 @@ func (s *stream) Read(b []byte) (int, error) {
 		n, err = s.Stream.Read(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
+	if errors.Is(err, io.EOF) && s.bytesRemainingInFrame > 0 {
+		err = io.ErrUnexpectedEOF
+	}
 	return n, err
 }
 

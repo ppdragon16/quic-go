@@ -2,6 +2,7 @@ package http3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -154,6 +155,9 @@ func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http
 
 	b := make([]byte, l)
 	if _, err := io.ReadFull(r, b); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return parseTrailersIncremental(c.decoder.Decode(b), int(maxHeaderBytes))
@@ -249,9 +253,10 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 				return
 			default:
 				if hijack != nil {
+					id, _ := c.Connection.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
 					if hijack(
 						StreamType(streamType),
-						c.Connection.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID),
+						id,
 						str,
 						nil,
 					) {

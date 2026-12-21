@@ -342,12 +342,24 @@ func (t *Transport) doDial(
 	// after doDial returns (if the handshake is successful).
 	errChan := make(chan error, 1)
 	recreateChan := make(chan errCloseForRecreating)
+	dialDone := make(chan struct{})
+	defer close(dialDone)
 	go func() {
 		err := conn.run()
 		var recreateErr *errCloseForRecreating
 		if errors.As(err, &recreateErr) {
-			recreateChan <- *recreateErr
-			return
+			select {
+			case recreateChan <- *recreateErr:
+				return
+			case <-dialDone:
+				if tracer != nil && tracer.Close != nil {
+					tracer.Close()
+				}
+				if t.isSingleUse {
+					t.Close()
+				}
+				return
+			}
 		}
 		if t.isSingleUse {
 			t.Close()
