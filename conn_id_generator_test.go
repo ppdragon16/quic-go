@@ -34,7 +34,7 @@ var _ = Describe("Connection ID Generator", func() {
 		g = newConnIDGenerator(
 			initialConnID,
 			&initialClientDestConnID,
-			func(c protocol.ConnectionID) { addedConnIDs = append(addedConnIDs, c) },
+			func(c protocol.ConnectionID) bool { addedConnIDs = append(addedConnIDs, c); return true },
 			statelessResetter,
 			func(c protocol.ConnectionID) { removedConnIDs = append(removedConnIDs, c) },
 			func(c protocol.ConnectionID) { retiredConnIDs = append(retiredConnIDs, c) },

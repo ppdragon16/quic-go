@@ -199,6 +199,8 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		if ok {
 			select {
 			case <-earlyConn.HandshakeComplete():
+			case <-c.connection.ctx.Done():
+				return nil, context.Cause(c.connection.ctx)
 			case <-req.Context().Done():
 				return nil, req.Context().Err()
 			}
@@ -214,6 +216,8 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		case <-c.connection.ReceivedSettings():
 		case <-connCtx.Done():
 			return nil, context.Cause(connCtx)
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
 		}
 		if !c.connection.Settings().EnableExtendedConnect {
 			return nil, errors.New("http3: server didn't enable Extended CONNECT")

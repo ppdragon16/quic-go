@@ -369,9 +369,15 @@ func (t *Transport) doDial(
 		select {
 		case <-errChan:
 		case <-recreateChan:
+			if tracer != nil && tracer.Close != nil {
+				tracer.Close()
+			}
 		}
 		return nil, context.Cause(ctx)
 	case params := <-recreateChan:
+		if tracer != nil && tracer.Close != nil {
+			tracer.Close()
+		}
 		if h, ok := t.handlerMap.Get(srcConnID); ok && h == conn {
 			t.handlerMap.Remove(srcConnID)
 		}

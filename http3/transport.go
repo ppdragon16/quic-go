@@ -103,7 +103,8 @@ type Transport struct {
 
 	Logger *slog.Logger
 
-	mutex sync.Mutex
+	mutex       sync.Mutex
+	transportMu sync.Mutex
 
 	initOnce sync.Once
 	initErr  error
@@ -327,17 +328,17 @@ func (t *Transport) dial(ctx context.Context, hostname string) (quic.EarlyConnec
 
 	dial := t.Dial
 	if dial == nil {
-		t.mutex.Lock()
+		t.transportMu.Lock()
 		if t.transport == nil {
 			udpConn, err := net.ListenUDP("udp", nil)
 			if err != nil {
-				t.mutex.Unlock()
+				t.transportMu.Unlock()
 				return nil, nil, err
 			}
 			t.transport = &quic.Transport{Conn: udpConn}
 		}
 		tr := t.transport
-		t.mutex.Unlock()
+		t.transportMu.Unlock()
 		dial = func(ctx context.Context, addr string, tlsCfg *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
 			network := "udp"
 			udpAddr, err := t.resolveUDPAddr(ctx, network, addr)
@@ -414,23 +415,30 @@ func (t *Transport) NewClientConn(conn quic.Connection) *ClientConn {
 // Close closes the QUIC connections that this Transport has used.
 func (t *Transport) Close() error {
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	for _, cl := range t.clients {
-		if err := cl.Close(); err != nil {
-			return err
-		}
-	}
+	clients := t.clients
 	t.clients = nil
-	if t.transport != nil {
-		if err := t.transport.Close(); err != nil {
-			return err
+	t.mutex.Unlock()
+
+	var firstErr error
+	for _, cl := range clients {
+		if err := cl.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
-		if err := t.transport.Conn.Close(); err != nil {
-			return err
-		}
-		t.transport = nil
 	}
-	return nil
+
+	t.transportMu.Lock()
+	tr := t.transport
+	t.transport = nil
+	t.transportMu.Unlock()
+	if tr != nil {
+		if err := tr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := tr.Conn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func validMethod(method string) bool {
@@ -461,11 +469,15 @@ func isNotToken(r rune) bool {
 // It also does not affect connections obtained via NewClientConn.
 func (t *Transport) CloseIdleConnections() {
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
+	var idle []*roundTripperWithCount
 	for hostname, cl := range t.clients {
 		if cl.useCount.Load() == 0 {
-			cl.Close()
+			idle = append(idle, cl)
 			delete(t.clients, hostname)
 		}
+	}
+	t.mutex.Unlock()
+	for _, cl := range idle {
+		_ = cl.Close()
 	}
 }

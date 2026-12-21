@@ -193,11 +193,16 @@ func ListenAddr(addr string, tlsConf *utls.Config, config *Config) (*Listener, e
 	if err != nil {
 		return nil, err
 	}
-	return (&Transport{
+	ln, err := (&Transport{
 		Conn:        conn,
 		createdConn: true,
 		isSingleUse: true,
 	}).Listen(tlsConf, config)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return ln, nil
 }
 
 // ListenAddrEarly works like ListenAddr, but it returns connections before the handshake completes.
@@ -206,11 +211,16 @@ func ListenAddrEarly(addr string, tlsConf *utls.Config, config *Config) (*EarlyL
 	if err != nil {
 		return nil, err
 	}
-	return (&Transport{
+	ln, err := (&Transport{
 		Conn:        conn,
 		createdConn: true,
 		isSingleUse: true,
 	}).ListenEarly(tlsConf, config)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return ln, nil
 }
 
 func listenUDP(addr string) (*net.UDPConn, error) {

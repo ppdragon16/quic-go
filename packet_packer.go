@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/exp/rand"
 
@@ -222,6 +223,7 @@ func (p *packetPacker) packConnectionClose(
 	var sealers [4]sealer
 	var hdrs [3]*wire.ExtendedHeader
 	var payloads [4]payload
+	var ccfs [4]*wire.ConnectionCloseFrame
 	var size protocol.ByteCount
 	var connID protocol.ConnectionID
 	var oneRTTPacketNumber protocol.PacketNumber
@@ -274,6 +276,7 @@ func (p *packetPacker) packConnectionClose(
 			return nil, err
 		}
 		sealers[i] = sealer
+		ccfs[i] = ccf
 		var hdr *wire.ExtendedHeader
 		if encLevel == protocol.Encryption1RTT {
 			connID = p.getDestConnID()
@@ -288,6 +291,46 @@ func (p *packetPacker) packConnectionClose(
 		payloads[i] = pl
 	}
 	buffer := getPacketBuffer()
+	limit := min(maxPacketSize, protocol.ByteCount(buffer.Cap()))
+	// Truncate the reason phrase (RFC 9000 §10.2.3) if the coalesced close
+	// packets exceed the packet buffer or maxPacketSize.
+	for size > limit && len(reason) > 0 {
+		var reasonCopies protocol.ByteCount
+		for i := range encLevels {
+			if sealers[i] != nil && len(ccfs[i].ReasonPhrase) > 0 {
+				reasonCopies++
+			}
+		}
+		if reasonCopies == 0 {
+			break
+		}
+		excess := size - limit
+		trim := (excess + reasonCopies - 1) / reasonCopies
+		if int(trim) >= len(reason) {
+			reason = ""
+		} else {
+			cut := len(reason) - int(trim)
+			for cut > 0 && !utf8.RuneStart(reason[cut]) {
+				cut--
+			}
+			reason = reason[:cut]
+		}
+		size = 0
+		for i, encLevel := range encLevels {
+			if sealers[i] == nil {
+				continue
+			}
+			if len(ccfs[i].ReasonPhrase) > 0 {
+				ccfs[i].ReasonPhrase = reason
+				payloads[i].length = ccfs[i].Length(v)
+			}
+			if encLevel == protocol.Encryption1RTT {
+				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, payloads[i])
+			} else {
+				size += p.longHeaderPacketLength(hdrs[i], payloads[i], v) + protocol.ByteCount(sealers[i].Overhead())
+			}
+		}
+	}
 	packet := &coalescedPacket{
 		buffer:         buffer,
 		longHdrPackets: make([]*longHeaderPacket, 0, numLongHdrPackets),
@@ -298,10 +341,10 @@ func (p *packetPacker) packConnectionClose(
 		}
 		var paddingLen protocol.ByteCount
 		if encLevel == protocol.EncryptionInitial {
-			paddingLen = p.initialPaddingLen(payloads[i].frames, size, maxPacketSize)
+			paddingLen = p.initialPaddingLen(payloads[i].frames, size, limit)
 		}
 		if encLevel == protocol.Encryption1RTT {
-			shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, keyPhase, payloads[i], paddingLen, maxPacketSize, sealers[i], false, v)
+			shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, keyPhase, payloads[i], paddingLen, limit, sealers[i], false, v)
 			if err != nil {
 				buffer.Release()
 				return nil, err

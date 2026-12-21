@@ -473,5 +473,6 @@ func (f *framer) Handle0RTTRejection() {
 		}
 	}
 	f.controlFrames = slices.Delete(f.controlFrames, j, len(f.controlFrames))
+	clear(f.streamsWithControlFrames)
 	f.updateHasControlFrames()
 }

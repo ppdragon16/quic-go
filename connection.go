@@ -264,7 +264,7 @@ var newConnection = func(
 	s.connIDGenerator = newConnIDGenerator(
 		srcConnID,
 		&clientDestConnID,
-		func(connID protocol.ConnectionID) { runner.Add(connID, s) },
+		func(connID protocol.ConnectionID) bool { return runner.Add(connID, s) },
 		statelessResetter,
 		runner.Remove,
 		runner.Retire,
@@ -376,7 +376,7 @@ var newClientConnection = func(
 	s.connIDGenerator = newConnIDGenerator(
 		srcConnID,
 		nil,
-		func(connID protocol.ConnectionID) { runner.Add(connID, s) },
+		func(connID protocol.ConnectionID) bool { return runner.Add(connID, s) },
 		statelessResetter,
 		runner.Remove,
 		runner.Retire,
@@ -511,6 +511,12 @@ func (s *connection) preSetup() {
 func (s *connection) abortAfterStartupFailure(startupErr error) error {
 	s.cryptoStreamHandler.Close()
 	s.handleCloseError(&closeError{err: startupErr, immediate: true})
+	s.receivedPackets.Drain(func(p receivedPacket) {
+		if p.buffer != nil {
+			p.buffer.Decrement()
+			p.buffer.MaybeRelease()
+		}
+	})
 	if s.tracer != nil && s.tracer.Close != nil {
 		s.tracer.Close()
 	}

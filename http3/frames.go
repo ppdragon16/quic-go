@@ -219,7 +219,7 @@ func parseGoAwayFrame(r io.ByteReader, l uint64) (*goAwayFrame, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cbr.Read != int(l) {
+	if uint64(cbr.Read) != l {
 		return nil, errors.New("GOAWAY frame: inconsistent length")
 	}
 	frame.StreamID = quic.StreamID(id)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go/internal/flowcontrol"
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -72,6 +73,22 @@ type streamsMap struct {
 	incomingUniStreams  *incomingStreamsMap[receiveStreamI]
 	capabilityCallback  func(n int64)
 	reset               bool
+	gen                 atomic.Uint64
+}
+
+// resetGuardSender drops stale onStreamCompleted callbacks from streams
+// created before ResetFor0RTT so they cannot race or delete 1-RTT streams.
+type resetGuardSender struct {
+	streamSender
+	sm  *streamsMap
+	gen uint64
+}
+
+func (g resetGuardSender) onStreamCompleted(id protocol.StreamID) {
+	if g.sm.gen.Load() != g.gen {
+		return
+	}
+	g.streamSender.onStreamCompleted(id)
 }
 
 var _ streamManager = &streamsMap{}
@@ -101,11 +118,12 @@ func newStreamsMap(
 }
 
 func (m *streamsMap) initMaps() {
+	sender := resetGuardSender{streamSender: m.sender, sm: m, gen: m.gen.Load()}
 	m.outgoingBidiStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeBidi,
 		func(num protocol.StreamNum) streamI {
 			id := num.StreamID(protocol.StreamTypeBidi, m.perspective)
-			return newStream(m.ctx, id, m.sender, m.newFlowController(id))
+			return newStream(m.ctx, id, sender, m.newFlowController(id))
 		},
 		m.queueControlFrame,
 		m.capabilityCallback,
@@ -114,7 +132,7 @@ func (m *streamsMap) initMaps() {
 		protocol.StreamTypeBidi,
 		func(num protocol.StreamNum) streamI {
 			id := num.StreamID(protocol.StreamTypeBidi, m.perspective.Opposite())
-			return newStream(m.ctx, id, m.sender, m.newFlowController(id))
+			return newStream(m.ctx, id, sender, m.newFlowController(id))
 		},
 		m.maxIncomingBidiStreams,
 		m.queueControlFrame,
@@ -123,7 +141,7 @@ func (m *streamsMap) initMaps() {
 		protocol.StreamTypeUni,
 		func(num protocol.StreamNum) sendStreamI {
 			id := num.StreamID(protocol.StreamTypeUni, m.perspective)
-			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id))
+			return newSendStream(m.ctx, id, sender, m.newFlowController(id))
 		},
 		m.queueControlFrame,
 		m.capabilityCallback,
@@ -132,7 +150,7 @@ func (m *streamsMap) initMaps() {
 		protocol.StreamTypeUni,
 		func(num protocol.StreamNum) receiveStreamI {
 			id := num.StreamID(protocol.StreamTypeUni, m.perspective.Opposite())
-			return newReceiveStream(id, m.sender, m.newFlowController(id))
+			return newReceiveStream(id, sender, m.newFlowController(id))
 		},
 		m.maxIncomingUniStreams,
 		m.queueControlFrame,
@@ -213,18 +231,28 @@ func (m *streamsMap) AcceptUniStream(ctx context.Context) (ReceiveStream, error)
 
 func (m *streamsMap) DeleteStream(id protocol.StreamID) error {
 	num := id.StreamNum()
+	m.mutex.Lock()
 	switch id.Type() {
 	case protocol.StreamTypeUni:
 		if id.InitiatedBy() == m.perspective {
-			return convertStreamError(m.outgoingUniStreams.DeleteStream(num), protocol.StreamTypeUni, m.perspective)
+			mm := m.outgoingUniStreams
+			m.mutex.Unlock()
+			return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeUni, m.perspective)
 		}
-		return convertStreamError(m.incomingUniStreams.DeleteStream(num), protocol.StreamTypeUni, m.perspective.Opposite())
+		mm := m.incomingUniStreams
+		m.mutex.Unlock()
+		return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeUni, m.perspective.Opposite())
 	case protocol.StreamTypeBidi:
 		if id.InitiatedBy() == m.perspective {
-			return convertStreamError(m.outgoingBidiStreams.DeleteStream(num), protocol.StreamTypeBidi, m.perspective)
+			mm := m.outgoingBidiStreams
+			m.mutex.Unlock()
+			return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeBidi, m.perspective)
 		}
-		return convertStreamError(m.incomingBidiStreams.DeleteStream(num), protocol.StreamTypeBidi, m.perspective.Opposite())
+		mm := m.incomingBidiStreams
+		m.mutex.Unlock()
+		return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeBidi, m.perspective.Opposite())
 	}
+	m.mutex.Unlock()
 	panic("")
 }
 
@@ -328,6 +356,7 @@ func (m *streamsMap) ResetFor0RTT() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	m.reset = true
+	m.gen.Add(1)
 	m.CloseWithError(Err0RTTRejected)
 	m.initMaps()
 }

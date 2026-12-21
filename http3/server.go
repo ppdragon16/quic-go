@@ -392,7 +392,14 @@ func (s *Server) serveListener(ln QUICEarlyListener) error {
 		if err != nil {
 			return err
 		}
+		s.mutex.Lock()
+		if s.closed {
+			s.mutex.Unlock()
+			_ = conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			return http.ErrServerClosed
+		}
 		s.connCount.Add(1)
+		s.mutex.Unlock()
 		go func() {
 			defer s.decreaseConnCount()
 			if err := s.handleConn(conn); err != nil {
@@ -797,11 +804,10 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 // It is the caller's responsibility to close any connection passed to ServeQUICConn.
 func (s *Server) Close() error {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
 	s.closed = true
 	// server is never used
 	if s.closeCtx == nil {
+		s.mutex.Unlock()
 		return nil
 	}
 	s.closeCancel()
@@ -812,11 +818,15 @@ func (s *Server) Close() error {
 			err = cerr
 		}
 	}
-	if s.connCount.Load() == 0 {
+	done := s.connHandlingDone
+	wait := s.connCount.Load() > 0
+	s.mutex.Unlock()
+	if !wait {
 		return err
 	}
-	// wait for all connections to be closed
-	<-s.connHandlingDone
+	// Wait for all connections to be closed outside s.mutex so active handlers
+	// calling SetQUICHeaders or Close cannot deadlock.
+	<-done
 	return err
 }
 

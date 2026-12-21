@@ -15,7 +15,7 @@ type connIDGenerator struct {
 	activeSrcConnIDs        map[uint64]protocol.ConnectionID
 	initialClientDestConnID *protocol.ConnectionID // nil for the client
 
-	addConnectionID    func(protocol.ConnectionID)
+	addConnectionID    func(protocol.ConnectionID) bool
 	statelessResetter  *statelessResetter
 	removeConnectionID func(protocol.ConnectionID)
 	retireConnectionID func(protocol.ConnectionID)
@@ -26,7 +26,7 @@ type connIDGenerator struct {
 func newConnIDGenerator(
 	initialConnectionID protocol.ConnectionID,
 	initialClientDestConnID *protocol.ConnectionID, // nil for the client
-	addConnectionID func(protocol.ConnectionID),
+	addConnectionID func(protocol.ConnectionID) bool,
 	statelessResetter *statelessResetter,
 	removeConnectionID func(protocol.ConnectionID),
 	retireConnectionID func(protocol.ConnectionID),
@@ -95,12 +95,22 @@ func (m *connIDGenerator) Retire(seq uint64, sentWithDestConnID protocol.Connect
 }
 
 func (m *connIDGenerator) issueNewConnID() error {
-	connID, err := m.generator.GenerateConnectionID()
-	if err != nil {
-		return err
+	const maxCIDRetries = 8
+	var connID protocol.ConnectionID
+	for attempt := 0; ; attempt++ {
+		var err error
+		connID, err = m.generator.GenerateConnectionID()
+		if err != nil {
+			return err
+		}
+		if m.addConnectionID(connID) {
+			break
+		}
+		if attempt+1 >= maxCIDRetries {
+			return fmt.Errorf("failed to allocate unique connection ID")
+		}
 	}
 	m.activeSrcConnIDs[m.highestSeq+1] = connID
-	m.addConnectionID(connID)
 	m.queueControlFrame(&wire.NewConnectionIDFrame{
 		SequenceNumber:      m.highestSeq + 1,
 		ConnectionID:        connID,
