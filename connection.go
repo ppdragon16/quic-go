@@ -646,30 +646,46 @@ runLoop:
 					// to the queue length observed at entry so we eventually get
 					// a chance to send out an ACK when receiving a lot of packets.
 					remaining := s.receivedPackets.Len()
+					var toRelease [32]*packetBuffer
 					for remaining > 0 {
 						n := s.receivedPackets.PopBatch(rxBatch[:min(remaining, len(rxBatch))])
 						if n == 0 {
 							break
 						}
 						remaining -= n
+						nRel := 0
 						for i := 0; i < n; i++ {
 							p := rxBatch[i]
 							rxBatch[i] = receivedPacket{}
-							if processed := s.handlePacketImpl(p); processed {
+							processed, relBuf := s.handlePacketCore(p, true)
+							if processed {
 								wasProcessed = true
+							}
+							if relBuf != nil {
+								toRelease[nRel] = relBuf
+								nRel++
 							}
 							select {
 							case closeErr = <-s.closeChan:
 								for j := i + 1; j < n; j++ {
 									if b := rxBatch[j].buffer; b != nil {
 										b.Decrement()
-										b.MaybeRelease()
+										if b.refCount == 0 {
+											toRelease[nRel] = b
+											nRel++
+										}
 									}
 									rxBatch[j] = receivedPacket{}
 								}
+								putBackPacketBuffers(toRelease[:nRel])
+								clear(toRelease[:nRel])
 								break runLoop
 							default:
 							}
+						}
+						if nRel > 0 {
+							putBackPacketBuffers(toRelease[:nRel])
+							clear(toRelease[:nRel])
 						}
 					}
 				}
@@ -884,15 +900,25 @@ func (s *connection) handleHandshakeConfirmed(now time.Time) error {
 }
 
 func (s *connection) handlePacketImpl(rp receivedPacket) bool {
+	processed, _ := s.handlePacketCore(rp, false)
+	return processed
+}
+
+func (s *connection) handlePacketCore(rp receivedPacket, deferRelease bool) (bool, *packetBuffer) {
 	s.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
 
 	if wire.IsVersionNegotiationPacket(rp.data) {
 		s.handleVersionNegotiationPacket(rp)
 		if rp.buffer != nil {
 			rp.buffer.Decrement()
-			rp.buffer.MaybeRelease()
+			if rp.buffer.refCount == 0 {
+				if deferRelease {
+					return false, rp.buffer
+				}
+				rp.buffer.putBack()
+			}
 		}
-		return false
+		return false, nil
 	}
 
 	var counter uint8
@@ -985,8 +1011,13 @@ func (s *connection) handlePacketImpl(rp receivedPacket) bool {
 	if !dispatched && p.buffer != nil {
 		p.buffer.Decrement()
 	}
-	p.buffer.MaybeRelease()
-	return processed
+	if p.buffer != nil && p.buffer.refCount == 0 {
+		if deferRelease {
+			return processed, p.buffer
+		}
+		p.buffer.putBack()
+	}
+	return processed, nil
 }
 
 func (s *connection) handleShortHeaderPacket(p receivedPacket) bool {

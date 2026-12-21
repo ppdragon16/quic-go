@@ -146,19 +146,31 @@ func getPacketBuffers(dst []*packetBuffer) {
 }
 
 // releasePacketBuffers decrements and releases a batch of packetBuffers back
-// to their respective pools, batching normal-sized buffers into a single
-// shard lock acquisition.
+// to their respective pools, batching both normal and GSO large buffers into
+// single shard lock acquisitions.
 func releasePacketBuffers(src []*packetBuffer) {
 	if len(src) == 0 {
 		return
 	}
-	var normal [sendQueueCapacity]*packetBuffer
-	nNormal := 0
 	for _, b := range src {
 		b.Decrement()
 		if b.refCount != 0 {
 			panic("packetBuffer refCount not zero")
 		}
+	}
+	putBackPacketBuffers(src)
+}
+
+// putBackPacketBuffers returns a batch of already-zero-refCount packetBuffers
+// to their respective pools using batched shard puts.
+func putBackPacketBuffers(src []*packetBuffer) {
+	if len(src) == 0 {
+		return
+	}
+	var normal [32]*packetBuffer
+	var large [sendQueueCapacity]*packetBuffer
+	nNormal, nLarge := 0, 0
+	for _, b := range src {
 		b.udpAddr.Zone = ""
 		switch cap(b.Data) {
 		case protocol.MaxPacketBufferSize:
@@ -166,16 +178,28 @@ func releasePacketBuffers(src []*packetBuffer) {
 				normal[nNormal] = b
 				nNormal++
 			} else {
-				getBufferPool().put(b)
+				getBufferPool().putBatch(normal[:nNormal])
+				nNormal = 1
+				normal[0] = b
 			}
 		case protocol.MaxLargePacketBufferSize:
-			getLargeBufferPool().put(b)
+			if nLarge < len(large) {
+				large[nLarge] = b
+				nLarge++
+			} else {
+				getLargeBufferPool().putBatch(large[:nLarge])
+				nLarge = 1
+				large[0] = b
+			}
 		default:
 			panic("putPacketBuffer called with packet of wrong size!")
 		}
 	}
 	if nNormal > 0 {
 		getBufferPool().putBatch(normal[:nNormal])
+	}
+	if nLarge > 0 {
+		getLargeBufferPool().putBatch(large[:nLarge])
 	}
 }
 

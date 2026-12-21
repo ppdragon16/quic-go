@@ -83,31 +83,6 @@ func newOOBReadState(c OOBCapablePacketConn) oobReadState {
 	return r
 }
 
-func refillBatchBuffers(buffers *[batchSize]*packetBuffer, count int) {
-	missing := 0
-	for i := 0; i < count; i++ {
-		if buffers[i] == nil {
-			missing++
-		}
-	}
-	if missing == 0 {
-		return
-	}
-	if missing == count {
-		getPacketBuffers(buffers[:count])
-		return
-	}
-	var tmp [batchSize]*packetBuffer
-	getPacketBuffers(tmp[:missing])
-	k := 0
-	for i := 0; i < count; i++ {
-		if buffers[i] == nil {
-			buffers[i] = tmp[k]
-			k++
-		}
-	}
-}
-
 func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
 	if !r.initialized {
 		refillBatchBuffers(&c.buffers, batchSize)

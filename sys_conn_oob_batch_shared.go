@@ -48,16 +48,38 @@ func newWrappedOOBRead(bc batchConn) *wrappedOOBRead {
 	return r
 }
 
+func refillBatchBuffers(buffers *[batchSize]*packetBuffer, count int) {
+	missing := 0
+	for i := 0; i < count; i++ {
+		if buffers[i] == nil {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return
+	}
+	if missing == count {
+		getPacketBuffers(buffers[:count])
+		return
+	}
+	var tmp [batchSize]*packetBuffer
+	getPacketBuffers(tmp[:missing])
+	k := 0
+	for i := 0; i < count; i++ {
+		if buffers[i] == nil {
+			buffers[i] = tmp[k]
+			k++
+		}
+	}
+}
+
 func (r *wrappedOOBRead) read(c *oobConn, refill int) (int, error) {
 	r.messages = r.messages[:batchSize]
-	// Replace any consumed or uninitialized slots so the batch provider never
-	// sees nil buffers.
+	// Replace any consumed or uninitialized slots in one batched pool pop so
+	// the batch provider never sees nil buffers.
+	refillBatchBuffers(&c.buffers, batchSize)
 	for i := 0; i < batchSize; i++ {
 		buffer := c.buffers[i]
-		if buffer == nil {
-			buffer = getPacketBuffer()
-			c.buffers[i] = buffer
-		}
 		buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
 		r.messages[i].Buffers[0] = buffer.Data
 	}
