@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"slices"
@@ -272,11 +273,18 @@ func (c *sconn) SetRemoteAddr(addr net.Addr) {
 	if addr == nil {
 		return
 	}
-	key, comparable := addrPortKey(addr)
-	if comparable {
-		if prev := c.remote.Load(); prev != nil && prev.hasKey && prev.key == key {
+	prev := c.remote.Load()
+	if prev != nil && prev.udpAddr != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil &&
+			udpAddr.Port == prev.udpAddr.Port &&
+			udpAddr.Zone == prev.udpAddr.Zone &&
+			bytes.Equal(udpAddr.IP, prev.udpAddr.IP) {
 			return
 		}
+	}
+	key, comparable := addrPortKey(addr)
+	if comparable && prev != nil && prev.hasKey && prev.key == key {
+		return
 	}
 	owned := ownedNetAddr(addr)
 	rem := &resolvedRemote{

@@ -3,6 +3,7 @@ package flowcontrol
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -12,6 +13,7 @@ import (
 
 type connectionFlowController struct {
 	baseFlowController
+	hasUpdate atomic.Bool
 }
 
 var _ ConnectionFlowController = &connectionFlowController{}
@@ -62,15 +64,23 @@ func (c *connectionFlowController) AddBytesRead(n protocol.ByteCount) (hasWindow
 	defer c.mutex.Unlock()
 
 	c.baseFlowController.addBytesRead(n)
-	return c.baseFlowController.hasWindowUpdate()
+	hasWindowUpdate = c.baseFlowController.hasWindowUpdate()
+	if hasWindowUpdate {
+		c.hasUpdate.Store(true)
+	}
+	return hasWindowUpdate
 }
 
 func (c *connectionFlowController) GetWindowUpdate(now time.Time) protocol.ByteCount {
+	if !c.hasUpdate.Load() {
+		return 0
+	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
 	oldWindowSize := c.receiveWindowSize
 	offset := c.baseFlowController.getWindowUpdate(now)
+	c.hasUpdate.Store(c.baseFlowController.hasWindowUpdate())
 	if c.logger.Debug() && oldWindowSize < c.receiveWindowSize {
 		c.logger.Debugf("Increasing receive flow control window for the connection to %d kB", c.receiveWindowSize/(1<<10))
 	}
@@ -89,6 +99,9 @@ func (c *connectionFlowController) EnsureMinimumWindowSize(inc protocol.ByteCoun
 	newSize := min(inc, c.maxReceiveWindowSize)
 	if delta := newSize - c.receiveWindowSize; delta > 0 && c.allowWindowIncrease(delta) {
 		c.receiveWindowSize = newSize
+		if c.baseFlowController.hasWindowUpdate() {
+			c.hasUpdate.Store(true)
+		}
 		if c.logger.Debug() {
 			c.logger.Debugf("Increasing receive flow control window for the connection to %d, in response to stream flow control window increase", newSize)
 		}
@@ -109,5 +122,6 @@ func (c *connectionFlowController) Reset() error {
 	c.bytesSent = 0
 	c.lastBlockedAt = 0
 	c.sendWindow = 0
+	c.hasUpdate.Store(false)
 	return nil
 }

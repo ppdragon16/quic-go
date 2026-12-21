@@ -1072,7 +1072,14 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		}
 	}
 	if paddingLen > 0 {
-		raw = append(raw, make([]byte, paddingLen)...)
+		pad := int(paddingLen)
+		if cap(raw)-len(raw) >= pad {
+			start := len(raw)
+			raw = raw[:start+pad]
+			clear(raw[start:])
+		} else {
+			raw = append(raw, make([]byte, pad)...)
+		}
 	}
 	// Randomize the order of the control frames.
 	// This makes sure that the receiver doesn't rely on the order in which frames are packed.
