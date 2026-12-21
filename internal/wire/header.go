@@ -284,19 +284,17 @@ func (h *Header) PacketType() string {
 	return h.Type.String()
 }
 
-func readPacketNumber(data []byte, pnLen protocol.PacketNumberLen) (protocol.PacketNumber, error) {
-	var pn protocol.PacketNumber
+func readPacketNumber(data []byte, pnLen protocol.PacketNumberLen) protocol.PacketNumber {
 	switch pnLen {
 	case protocol.PacketNumberLen1:
-		pn = protocol.PacketNumber(data[0])
+		return protocol.PacketNumber(data[0])
 	case protocol.PacketNumberLen2:
-		pn = protocol.PacketNumber(binary.BigEndian.Uint16(data[:2]))
+		return protocol.PacketNumber(binary.BigEndian.Uint16(data[:2]))
 	case protocol.PacketNumberLen3:
-		pn = protocol.PacketNumber(uint32(data[2]) + uint32(data[1])<<8 + uint32(data[0])<<16)
+		return protocol.PacketNumber(uint32(data[2]) + uint32(data[1])<<8 + uint32(data[0])<<16)
 	case protocol.PacketNumberLen4:
-		pn = protocol.PacketNumber(binary.BigEndian.Uint32(data[:4]))
+		return protocol.PacketNumber(binary.BigEndian.Uint32(data[:4]))
 	default:
-		return 0, fmt.Errorf("invalid packet number length: %d", pnLen)
+		return 0
 	}
-	return pn, nil
 }

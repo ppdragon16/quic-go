@@ -8,6 +8,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quic-go/qpack"
@@ -26,6 +27,39 @@ type HTTPStreamer interface {
 const frameHeaderLen = 16
 
 const maxSmallResponseSize = 4096
+
+const maxPooledHeaderBufCap = 64 << 10
+
+type responseHeaderBuf struct {
+	headerBuf bytes.Buffer
+	enc       *qpack.Encoder
+	outBuf    []byte
+}
+
+var responseHeaderBufPool = sync.Pool{
+	New: func() any {
+		b := &responseHeaderBuf{
+			outBuf: make([]byte, 0, 256),
+		}
+		b.headerBuf.Grow(256)
+		b.enc = qpack.NewEncoder(&b.headerBuf)
+		return b
+	},
+}
+
+func getResponseHeaderBuf() *responseHeaderBuf {
+	return responseHeaderBufPool.Get().(*responseHeaderBuf)
+}
+
+func putResponseHeaderBuf(b *responseHeaderBuf) {
+	_ = b.enc.Close()
+	if b.headerBuf.Cap() > maxPooledHeaderBufCap || cap(b.outBuf) > maxPooledHeaderBufCap {
+		return
+	}
+	b.headerBuf.Reset()
+	b.outBuf = b.outBuf[:0]
+	responseHeaderBufPool.Put(b)
+}
 
 type responseWriter struct {
 	str *stream
@@ -197,9 +231,10 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 }
 
 func (w *responseWriter) writeHeader(status int) error {
-	var headers bytes.Buffer
-	enc := qpack.NewEncoder(&headers)
-	if err := enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
+	pb := getResponseHeaderBuf()
+	defer putResponseHeaderBuf(pb)
+
+	if err := pb.enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
 		return err
 	}
 
@@ -224,15 +259,15 @@ func (w *responseWriter) writeHeader(status int) error {
 			continue
 		}
 		for index := range v {
-			if err := enc.WriteField(qpack.HeaderField{Name: strings.ToLower(k), Value: v[index]}); err != nil {
+			if err := pb.enc.WriteField(qpack.HeaderField{Name: strings.ToLower(k), Value: v[index]}); err != nil {
 				return err
 			}
 		}
 	}
 
-	buf := make([]byte, 0, frameHeaderLen+headers.Len())
-	buf = (&headersFrame{Length: uint64(headers.Len())}).Append(buf)
-	buf = append(buf, headers.Bytes()...)
+	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
+	buf = append(buf, pb.headerBuf.Bytes()...)
+	pb.outBuf = buf
 
 	_, err := w.str.writeUnframed(buf)
 	return err
@@ -309,22 +344,23 @@ func (w *responseWriter) writeTrailers() error {
 		return nil
 	}
 
-	var b bytes.Buffer
-	enc := qpack.NewEncoder(&b)
+	pb := getResponseHeaderBuf()
+	defer putResponseHeaderBuf(pb)
+
 	for trailer := range w.trailers {
 		trailerName := strings.ToLower(strings.TrimPrefix(trailer, http.TrailerPrefix))
 		if vals, ok := w.header[trailer]; ok {
 			for _, val := range vals {
-				if err := enc.WriteField(qpack.HeaderField{Name: trailerName, Value: val}); err != nil {
+				if err := pb.enc.WriteField(qpack.HeaderField{Name: trailerName, Value: val}); err != nil {
 					return err
 				}
 			}
 		}
 	}
 
-	buf := make([]byte, 0, frameHeaderLen+b.Len())
-	buf = (&headersFrame{Length: uint64(b.Len())}).Append(buf)
-	buf = append(buf, b.Bytes()...)
+	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
+	buf = append(buf, pb.headerBuf.Bytes()...)
+	pb.outBuf = buf
 	_, err := w.str.writeUnframed(buf)
 	w.trailerWritten = true
 	return err

@@ -39,15 +39,11 @@ func (h *ExtendedHeader) parse(data []byte) (bool /* reserved bits valid */, err
 		return false, io.EOF
 	}
 
-	pn, err := readPacketNumber(data[h.Header.ParsedLen():], h.PacketNumberLen)
-	if err != nil {
-		return true, nil
-	}
-	h.PacketNumber = pn
+	h.PacketNumber = readPacketNumber(data[h.Header.ParsedLen():], h.PacketNumberLen)
 	reservedBitsValid := h.typeByte&0xc == 0
 
 	h.parsedLen = h.Header.ParsedLen() + protocol.ByteCount(h.PacketNumberLen)
-	return reservedBitsValid, err
+	return reservedBitsValid, nil
 }
 
 // Append appends the Header.

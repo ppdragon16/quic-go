@@ -27,15 +27,13 @@ func ParseShortHeader(data []byte, connIDLen int) (length int, _ protocol.Packet
 	}
 
 	pos := 1 + connIDLen
-	pn, err := readPacketNumber(data[pos:], pnLen)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
+	pn := readPacketNumber(data[pos:], pnLen)
 	kp := protocol.KeyPhaseZero
 	if data[0]&0b100 > 0 {
 		kp = protocol.KeyPhaseOne
 	}
 
+	var err error
 	if data[0]&0x18 != 0 {
 		err = ErrInvalidReservedBits
 	}
