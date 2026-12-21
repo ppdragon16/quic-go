@@ -127,6 +127,10 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", clientDestConnID)
 		return false
 	}
+	if _, ok := h.handlers[newConnID]; ok {
+		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", newConnID)
+		return false
+	}
 	h.handlers[clientDestConnID] = handler
 	h.handlers[newConnID] = handler
 	h.logger.Debugf("Adding connection IDs %s and %s for a new connection.", clientDestConnID, newConnID)
@@ -177,7 +181,9 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 	time.AfterFunc(h.deleteRetiredConnsAfter, func() {
 		h.mutex.Lock()
 		for _, id := range ids {
-			delete(h.handlers, id)
+			if h.handlers[id] == handler {
+				delete(h.handlers, id)
+			}
 		}
 		h.mutex.Unlock()
 		h.logger.Debugf("Removing connection IDs %s for a closed connection after it has been retired.", ids)

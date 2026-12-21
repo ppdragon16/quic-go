@@ -272,13 +272,14 @@ type Server struct {
 	mutex     sync.RWMutex
 	listeners map[*QUICEarlyListener]listenerInfo
 
-	closed           bool
-	closeCtx         context.Context    // canceled when the server is closed
-	closeCancel      context.CancelFunc // cancels the closeCtx
-	graceCtx         context.Context    // canceled when the server is closed or gracefully closed
-	graceCancel      context.CancelFunc // cancels the graceCtx
-	connCount        atomic.Int64
-	connHandlingDone chan struct{}
+	closed               bool
+	closeCtx             context.Context    // canceled when the server is closed
+	closeCancel          context.CancelFunc // cancels the closeCtx
+	graceCtx             context.Context    // canceled when the server is closed or gracefully closed
+	graceCancel          context.CancelFunc // cancels the graceCtx
+	connCount            atomic.Int64
+	connHandlingDone     chan struct{}
+	connHandlingDoneOnce sync.Once
 
 	altSvcHeader string
 }
@@ -336,23 +337,29 @@ func (s *Server) init() {
 	if s.closeCtx == nil {
 		s.closeCtx, s.closeCancel = context.WithCancel(context.Background())
 		s.graceCtx, s.graceCancel = context.WithCancel(s.closeCtx)
+		s.connHandlingDone = make(chan struct{})
 	}
-	s.connHandlingDone = make(chan struct{}, 1)
 }
 
 func (s *Server) decreaseConnCount() {
 	if s.connCount.Add(-1) == 0 && s.graceCtx.Err() != nil {
-		close(s.connHandlingDone)
+		s.connHandlingDoneOnce.Do(func() {
+			close(s.connHandlingDone)
+		})
 	}
 }
 
 // ServeQUICConn serves a single QUIC connection.
 func (s *Server) ServeQUICConn(conn quic.Connection) error {
 	s.mutex.Lock()
+	if s.closed {
+		s.mutex.Unlock()
+		return http.ErrServerClosed
+	}
 	s.init()
+	s.connCount.Add(1)
 	s.mutex.Unlock()
 
-	s.connCount.Add(1)
 	defer s.decreaseConnCount()
 
 	return s.handleConn(conn)
@@ -578,6 +585,7 @@ func (s *Server) handleConn(conn quic.Connection) error {
 		s.Logger,
 		s.IdleTimeout,
 	)
+	defer hconn.stopIdleTimer()
 	go hconn.handleUnidirectionalStreams(s.UniStreamHijacker)
 
 	var nextStreamID quic.StreamID

@@ -32,6 +32,8 @@ func parseConnectionCloseFrame(frame *ConnectionCloseFrame, b []byte, typ uint64
 		}
 		b = b[l:]
 		frame.FrameType = ft
+	} else {
+		frame.FrameType = 0
 	}
 	var reasonPhraseLen uint64
 	reasonPhraseLen, l, err = quicvarint.Parse(b)
@@ -39,11 +41,11 @@ func parseConnectionCloseFrame(frame *ConnectionCloseFrame, b []byte, typ uint64
 		return 0, replaceUnexpectedEOF(err)
 	}
 	b = b[l:]
-	if int(reasonPhraseLen) > len(b) {
+	if reasonPhraseLen > uint64(len(b)) {
 		return 0, io.EOF
 	}
 
-	reasonPhrase := make([]byte, reasonPhraseLen)
+	reasonPhrase := make([]byte, int(reasonPhraseLen))
 	copy(reasonPhrase, b)
 	frame.ReasonPhrase = string(reasonPhrase)
 	return startLen - len(b) + int(reasonPhraseLen), nil

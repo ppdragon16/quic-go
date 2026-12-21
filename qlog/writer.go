@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/francoispqt/gojay"
@@ -25,6 +26,8 @@ type writer struct {
 	referenceTime time.Time
 	tr            *trace
 
+	mu         sync.RWMutex
+	closed     bool
 	events     chan event
 	encodeErr  error
 	runStopped chan struct{}
@@ -41,6 +44,11 @@ func newWriter(w io.WriteCloser, tr *trace) *writer {
 }
 
 func (w *writer) RecordEvent(eventTime time.Time, details eventDetails) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return
+	}
 	w.events <- event{
 		RelativeTime: eventTime.Sub(w.referenceTime),
 		eventDetails: details,
@@ -89,7 +97,15 @@ func (w *writer) Close() {
 }
 
 func (w *writer) close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		<-w.runStopped
+		return nil
+	}
+	w.closed = true
 	close(w.events)
+	w.mu.Unlock()
 	<-w.runStopped
 	if w.encodeErr != nil {
 		return w.encodeErr

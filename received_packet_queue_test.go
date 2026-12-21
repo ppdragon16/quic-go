@@ -16,7 +16,9 @@ func TestReceivedPacketQueuePopBatch(t *testing.T) {
 
 	// Push 12 packets, pop 5 to advance head past 0, then push 12 more to wrap around.
 	for i := 0; i < 12; i++ {
-		require.True(t, q.Push(receivedPacket{data: []byte{byte(i)}}))
+		pushed, closed := q.Push(receivedPacket{data: []byte{byte(i)}})
+		require.True(t, pushed)
+		require.False(t, closed)
 	}
 	require.Equal(t, 12, q.Len())
 
@@ -29,7 +31,9 @@ func TestReceivedPacketQueuePopBatch(t *testing.T) {
 
 	// Push 12 more (triggers growth & wraparound).
 	for i := 12; i < 24; i++ {
-		require.True(t, q.Push(receivedPacket{data: []byte{byte(i)}}))
+		pushed, closed := q.Push(receivedPacket{data: []byte{byte(i)}})
+		require.True(t, pushed)
+		require.False(t, closed)
 	}
 	require.Equal(t, 19, q.Len())
 
@@ -40,7 +44,9 @@ func TestReceivedPacketQueuePopBatch(t *testing.T) {
 		require.Equal(t, byte(5+i), dst[i].data[0])
 	}
 	for i := 24; i < 36; i++ {
-		require.True(t, q.Push(receivedPacket{data: []byte{byte(i)}}))
+		pushed, closed := q.Push(receivedPacket{data: []byte{byte(i)}})
+		require.True(t, pushed)
+		require.False(t, closed)
 	}
 
 	// Drain remaining 23 packets in batches of 8.
@@ -61,7 +67,9 @@ func TestReceivedPacketQueuePushBatchWraparoundAndGrowth(t *testing.T) {
 	var q receivedPacketQueue
 	q.init()
 
-	require.Equal(t, 0, q.PushBatch(nil))
+	n0, closed0 := q.PushBatch(nil)
+	require.Equal(t, 0, n0)
+	require.False(t, closed0)
 	select {
 	case <-q.Chan():
 		t.Fatal("empty PushBatch must not signal")
@@ -73,7 +81,9 @@ func TestReceivedPacketQueuePushBatchWraparoundAndGrowth(t *testing.T) {
 	for i := range batch1 {
 		batch1[i] = receivedPacket{data: []byte{byte(i)}}
 	}
-	require.Equal(t, 10, q.PushBatch(batch1))
+	n1, closed1 := q.PushBatch(batch1)
+	require.Equal(t, 10, n1)
+	require.False(t, closed1)
 	require.Equal(t, 10, q.Len())
 	select {
 	case <-q.Chan():
@@ -99,7 +109,9 @@ func TestReceivedPacketQueuePushBatchWraparoundAndGrowth(t *testing.T) {
 	for i := range batch2 {
 		batch2[i] = receivedPacket{data: []byte{byte(10 + i)}}
 	}
-	require.Equal(t, 8, q.PushBatch(batch2))
+	n2, closed2 := q.PushBatch(batch2)
+	require.Equal(t, 8, n2)
+	require.False(t, closed2)
 	require.Equal(t, 12, q.Len())
 	select {
 	case <-q.Chan():
@@ -112,7 +124,9 @@ func TestReceivedPacketQueuePushBatchWraparoundAndGrowth(t *testing.T) {
 	for i := range batch3 {
 		batch3[i] = receivedPacket{data: []byte{byte(18 + i)}}
 	}
-	require.Equal(t, 10, q.PushBatch(batch3))
+	n3, closed3 := q.PushBatch(batch3)
+	require.Equal(t, 10, n3)
+	require.False(t, closed3)
 	require.Equal(t, 22, q.Len())
 
 	// Drain and verify exact FIFO ordering (6..27).
@@ -138,7 +152,9 @@ func TestReceivedPacketQueuePushBatchOverflowReleasesBuffers(t *testing.T) {
 	for i := range pre {
 		pre[i] = receivedPacket{data: []byte{byte(i)}}
 	}
-	require.Equal(t, prefill, q.PushBatch(pre))
+	nPre, closedPre := q.PushBatch(pre)
+	require.Equal(t, prefill, nPre)
+	require.False(t, closedPre)
 	require.Equal(t, prefill, q.Len())
 
 	// Drain initial signal.
@@ -158,8 +174,9 @@ func TestReceivedPacketQueuePushBatchOverflowReleasesBuffers(t *testing.T) {
 	sharedOverflow := pkts[9].buffer
 	sharedOverflow.Split()
 
-	pushed := q.PushBatch(pkts)
+	pushed, closed := q.PushBatch(pkts)
 	require.Equal(t, 4, pushed)
+	require.False(t, closed)
 	require.Equal(t, maxReceivedPacketsCap, q.Len())
 
 	// Shared overflow buffer should now have refCount == 1; releasing our ref must not panic.

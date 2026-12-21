@@ -297,24 +297,45 @@ func (t *Transport) doDial(
 	logger := utils.DefaultLogger.WithPrefix("client")
 	logger.Infof("Starting new connection to %s (%s -> %s), source connection ID %s, destination connection ID %s, version %s", tlsConf.ServerName, sendConn.LocalAddr(), sendConn.RemoteAddr(), srcConnID, destConnID, version)
 
-	conn := newClientConnection(
-		context.WithoutCancel(ctx),
-		sendConn,
-		t.handlerMap,
-		destConnID,
-		srcConnID,
-		t.connIDGenerator,
-		t.statelessResetter,
-		config,
-		tlsConf,
-		initialPacketNumber,
-		use0RTT,
-		hasNegotiatedVersion,
-		tracer,
-		logger,
-		version,
-	)
-	t.handlerMap.Add(srcConnID, conn)
+	var conn quicConn
+	const maxCIDRetries = 8
+	for attempt := 0; ; attempt++ {
+		conn = newClientConnection(
+			context.WithoutCancel(ctx),
+			sendConn,
+			t.handlerMap,
+			destConnID,
+			srcConnID,
+			t.connIDGenerator,
+			t.statelessResetter,
+			config,
+			tlsConf,
+			initialPacketNumber,
+			use0RTT,
+			hasNegotiatedVersion,
+			tracer,
+			logger,
+			version,
+		)
+		if t.handlerMap.Add(srcConnID, conn) {
+			break
+		}
+		if attempt+1 >= maxCIDRetries {
+			t.mutex.Unlock()
+			if tracer != nil && tracer.Close != nil {
+				tracer.Close()
+			}
+			return nil, errors.New("failed to allocate unique source connection ID")
+		}
+		srcConnID, err = t.connIDGenerator.GenerateConnectionID()
+		if err != nil {
+			t.mutex.Unlock()
+			if tracer != nil && tracer.Close != nil {
+				tracer.Close()
+			}
+			return nil, err
+		}
+	}
 	t.mutex.Unlock()
 
 	// The error channel needs to be buffered, as the run loop will continue running

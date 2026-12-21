@@ -211,6 +211,7 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	if err != nil {
 		return nil, err
 	}
+	defer cl.useCount.Add(-1)
 
 	select {
 	case <-cl.dialing:
@@ -223,7 +224,6 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		return nil, cl.dialErr
 	}
 	traceGotConn(trace, cl.conn, isReused)
-	defer cl.useCount.Add(-1)
 	rsp, err := cl.clientConn.RoundTrip(req)
 	if err != nil {
 		// request aborted due to context cancellation
@@ -327,13 +327,17 @@ func (t *Transport) dial(ctx context.Context, hostname string) (quic.EarlyConnec
 
 	dial := t.Dial
 	if dial == nil {
+		t.mutex.Lock()
 		if t.transport == nil {
 			udpConn, err := net.ListenUDP("udp", nil)
 			if err != nil {
+				t.mutex.Unlock()
 				return nil, nil, err
 			}
 			t.transport = &quic.Transport{Conn: udpConn}
 		}
+		tr := t.transport
+		t.mutex.Unlock()
 		dial = func(ctx context.Context, addr string, tlsCfg *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
 			network := "udp"
 			udpAddr, err := t.resolveUDPAddr(ctx, network, addr)
@@ -343,7 +347,7 @@ func (t *Transport) dial(ctx context.Context, hostname string) (quic.EarlyConnec
 			trace := httptrace.ContextClientTrace(ctx)
 			traceConnectStart(trace, network, udpAddr.String())
 			traceTLSHandshakeStart(trace)
-			conn, err := t.transport.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+			conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
 			var state utls.ConnectionState
 			if conn != nil {
 				state = conn.ConnectionState().TLS

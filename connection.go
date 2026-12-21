@@ -546,9 +546,11 @@ func (s *connection) run() error {
 	s.timer = *newTimer()
 
 	if err := s.cryptoStreamHandler.StartHandshake(s.ctx); err != nil {
+		closeErr.err = err
 		return s.abortAfterStartupFailure(err)
 	}
 	if err := s.handleHandshakeEvents(time.Now()); err != nil {
+		closeErr.err = err
 		return s.abortAfterStartupFailure(err)
 	}
 	go func() {
@@ -750,6 +752,14 @@ runLoop:
 	s.cryptoStreamHandler.Close()
 	s.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
 	s.handleCloseError(&closeErr)
+	// Mark receivedPackets closed and release queued buffers before closing the
+	// tracer so late packets don't observe a full queue and log to a closed tracer.
+	s.receivedPackets.Drain(func(p receivedPacket) {
+		if p.buffer != nil {
+			p.buffer.Decrement()
+			p.buffer.MaybeRelease()
+		}
+	})
 	if s.tracer != nil && s.tracer.Close != nil {
 		if e := (&errCloseForRecreating{}); !errors.As(closeErr.err, &e) {
 			s.tracer.Close()
@@ -1510,12 +1520,13 @@ func (s *connection) handleFrame(
 func (s *connection) handlePacket(p receivedPacket) {
 	// Discard packets once the amount of queued packets is larger than
 	// the maximum queue capacity, protocol.MaxConnUnprocessedPackets.
-	if !s.receivedPackets.Push(p) {
+	pushed, closed := s.receivedPackets.Push(p)
+	if !pushed {
 		// Dropped: release the buffer (and its embedded address).
 		if p.buffer != nil {
 			p.buffer.Release()
 		}
-		if s.tracer != nil && s.tracer.DroppedPacket != nil {
+		if !closed && s.tracer != nil && s.tracer.DroppedPacket != nil {
 			s.tracer.DroppedPacket(logging.PacketTypeNotDetermined, protocol.InvalidPacketNumber, p.Size(), logging.PacketDropDOSPrevention)
 		}
 	}
@@ -1524,8 +1535,8 @@ func (s *connection) handlePacket(p receivedPacket) {
 // handlePacketBatch enqueues a batch of packets destined for this connection
 // in a single lock acquisition on receivedPackets.
 func (s *connection) handlePacketBatch(pkts []receivedPacket) {
-	pushed := s.receivedPackets.PushBatch(pkts)
-	if pushed < len(pkts) && s.tracer != nil && s.tracer.DroppedPacket != nil {
+	pushed, closed := s.receivedPackets.PushBatch(pkts)
+	if !closed && pushed < len(pkts) && s.tracer != nil && s.tracer.DroppedPacket != nil {
 		for i := pushed; i < len(pkts); i++ {
 			s.tracer.DroppedPacket(logging.PacketTypeNotDetermined, protocol.InvalidPacketNumber, pkts[i].Size(), logging.PacketDropDOSPrevention)
 		}

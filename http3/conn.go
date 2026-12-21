@@ -59,6 +59,7 @@ type connection struct {
 
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
+	closed      bool
 }
 
 func newConnection(
@@ -90,11 +91,20 @@ func (c *connection) onIdleTimer() {
 	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
 }
 
+func (c *connection) stopIdleTimer() {
+	c.streamMx.Lock()
+	c.closed = true
+	if c.idleTimer != nil {
+		c.idleTimer.Stop()
+	}
+	c.streamMx.Unlock()
+}
+
 func (c *connection) clearStream(id quic.StreamID) {
 	c.streamMx.Lock()
 	dg := c.streams[id]
 	delete(c.streams, id)
-	if c.idleTimeout > 0 && len(c.streams) == 0 {
+	if !c.closed && c.idleTimeout > 0 && len(c.streams) == 0 {
 		c.idleTimer.Reset(c.idleTimeout)
 	}
 	c.streamMx.Unlock()

@@ -188,7 +188,14 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		if h.sendQueue.Len() < h.sendQueue.Cap() {
 			h.sendQueue.PushBack(f)
 			h.sendLen.Store(int32(h.sendQueue.Len()))
+			relay := h.sendQueue.Len() < h.sendQueue.Cap() && h.sendWaiters.Load() > 0
 			h.sendMx.Unlock()
+			if relay {
+				select {
+				case h.sent <- struct{}{}:
+				default:
+				}
+			}
 			h.hasData()
 			return nil
 		}
@@ -354,7 +361,14 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 		h.rcvMx.Lock()
 		if !h.rcvQueue.Empty() {
 			data := h.rcvQueue.PopFront()
+			relay := !h.rcvQueue.Empty() && h.rcvWaiters.Load() > 0
 			h.rcvMx.Unlock()
+			if relay {
+				select {
+				case h.rcvd <- struct{}{}:
+				default:
+				}
+			}
 			return data, nil
 		}
 		h.rcvWaiters.Add(1)

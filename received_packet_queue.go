@@ -45,11 +45,15 @@ func (q *receivedPacketQueue) Signal() {
 	}
 }
 
-func (q *receivedPacketQueue) Push(p receivedPacket) bool {
+func (q *receivedPacketQueue) Push(p receivedPacket) (pushed, closed bool) {
 	q.mu.Lock()
-	if q.closed || q.count >= maxReceivedPacketsCap {
+	if q.closed {
 		q.mu.Unlock()
-		return false
+		return false, true
+	}
+	if q.count >= maxReceivedPacketsCap {
+		q.mu.Unlock()
+		return false, false
 	}
 	if q.count == len(q.buf) {
 		newCap := initReceivedPacketsCap
@@ -73,17 +77,17 @@ func (q *receivedPacketQueue) Push(p receivedPacket) bool {
 	if wasEmpty {
 		q.Signal()
 	}
-	return true
+	return true, false
 }
 
 // PushBatch enqueues as many packets from pkts as fit in the queue under a
 // single lock acquisition and wakes the consumer once if the queue transitioned
 // from empty to non-empty. Any overflow packets beyond maxReceivedPacketsCap
 // have their buffers released via Decrement/MaybeRelease. Returns the number
-// of packets enqueued.
-func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) int {
+// of packets enqueued and whether the queue was already closed.
+func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) (pushed int, closed bool) {
 	if len(pkts) == 0 {
-		return 0
+		return 0, false
 	}
 	q.mu.Lock()
 	if q.closed {
@@ -94,7 +98,7 @@ func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) int {
 				b.MaybeRelease()
 			}
 		}
-		return 0
+		return 0, true
 	}
 	avail := maxReceivedPacketsCap - q.count
 	n := min(len(pkts), avail)
@@ -145,7 +149,7 @@ func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) int {
 			b.MaybeRelease()
 		}
 	}
-	return n
+	return n, false
 }
 
 func (q *receivedPacketQueue) Pop() (receivedPacket, bool) {
