@@ -636,3 +636,101 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 	conn.EXPECT().destroy(gomock.Any()).AnyTimes()
 	conn2.EXPECT().destroy(gomock.Any()).AnyTimes()
 }
+
+type mockBatchPacketHandler struct {
+	mockPacketHandler
+	batches [][]receivedPacket
+	singles []receivedPacket
+}
+
+func (h *mockBatchPacketHandler) handlePacket(p receivedPacket) {
+	h.singles = append(h.singles, p)
+}
+
+func (h *mockBatchPacketHandler) handlePacketBatch(pkts []receivedPacket) {
+	cp := append([]receivedPacket(nil), pkts...)
+	h.batches = append(h.batches, cp)
+}
+
+func TestTransportHandlePacketBatchCoalescing(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	phm := NewMockPacketHandlerManager(mockCtrl)
+
+	tr := &Transport{
+		connIDLen:  4,
+		handlerMap: phm,
+		logger:     utils.DefaultLogger,
+	}
+
+	cid1 := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	cid2 := protocol.ParseConnectionID([]byte{5, 6, 7, 8})
+	h1 := &mockBatchPacketHandler{}
+	h2 := &mockBatchPacketHandler{}
+
+	mkShort := func(cid protocol.ConnectionID, tag byte) receivedPacket {
+		buf := getPacketBuffer()
+		buf.Data = append(buf.Data[:0], 0x40)
+		buf.Data = append(buf.Data, cid.Bytes()...)
+		buf.Data = append(buf.Data, tag)
+		return receivedPacket{data: buf.Data, buffer: buf}
+	}
+	mkNonQUIC := func() receivedPacket {
+		buf := getPacketBuffer()
+		buf.Data = append(buf.Data[:0], 0x00, 0x01, 0x02)
+		return receivedPacket{data: buf.Data, buffer: buf}
+	}
+
+	// Expect exactly 1 handlerMap.Get per same-CID run:
+	// run 1: 3 packets for cid1 -> handlePacketBatch(3)
+	// middle: 1 non-QUIC packet -> dropped (not reading non-QUIC)
+	// run 2: 2 packets for cid2 -> handlePacketBatch(2)
+	// run 3: 1 packet for cid1 -> handlePacket(1)
+	gomock.InOrder(
+		phm.EXPECT().Get(cid1).Return(h1, true),
+		phm.EXPECT().Get(cid2).Return(h2, true),
+		phm.EXPECT().Get(cid1).Return(h1, true),
+	)
+
+	before, _, _ := PacketBufferPoolStats()
+	pkts := []receivedPacket{
+		mkShort(cid1, 1),
+		mkShort(cid1, 2),
+		mkShort(cid1, 3),
+		mkNonQUIC(),
+		mkShort(cid2, 4),
+		mkShort(cid2, 5),
+		mkShort(cid1, 6),
+	}
+	tr.handlePacketBatch(pkts)
+
+	require.Len(t, h1.batches, 1)
+	require.Len(t, h1.batches[0], 3)
+	require.Equal(t, byte(1), h1.batches[0][0].data[5])
+	require.Equal(t, byte(2), h1.batches[0][1].data[5])
+	require.Equal(t, byte(3), h1.batches[0][2].data[5])
+	require.Len(t, h1.singles, 1)
+	require.Equal(t, byte(6), h1.singles[0].data[5])
+
+	require.Len(t, h2.batches, 1)
+	require.Len(t, h2.batches[0], 2)
+	require.Equal(t, byte(4), h2.batches[0][0].data[5])
+	require.Equal(t, byte(5), h2.batches[0][1].data[5])
+	require.Empty(t, h2.singles)
+
+	// Release the packets delivered to handlers; non-QUIC packet was already released by handlePacketBatch.
+	for _, b := range h1.batches {
+		for _, p := range b {
+			p.buffer.Release()
+		}
+	}
+	for _, p := range h1.singles {
+		p.buffer.Release()
+	}
+	for _, b := range h2.batches {
+		for _, p := range b {
+			p.buffer.Release()
+		}
+	}
+	after, _, _ := PacketBufferPoolStats()
+	require.Equal(t, before.InFlight(), after.InFlight(), "buffers leaked during handlePacketBatch")
+}

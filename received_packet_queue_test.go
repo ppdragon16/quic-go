@@ -56,3 +56,121 @@ func TestReceivedPacketQueuePopBatch(t *testing.T) {
 	require.Equal(t, byte(36), expected)
 	require.Equal(t, 0, q.PopBatch(dst[:]))
 }
+
+func TestReceivedPacketQueuePushBatchWraparoundAndGrowth(t *testing.T) {
+	var q receivedPacketQueue
+	q.init()
+
+	require.Equal(t, 0, q.PushBatch(nil))
+	select {
+	case <-q.Chan():
+		t.Fatal("empty PushBatch must not signal")
+	default:
+	}
+
+	// Push 10 packets into empty queue: single signal.
+	batch1 := make([]receivedPacket, 10)
+	for i := range batch1 {
+		batch1[i] = receivedPacket{data: []byte{byte(i)}}
+	}
+	require.Equal(t, 10, q.PushBatch(batch1))
+	require.Equal(t, 10, q.Len())
+	select {
+	case <-q.Chan():
+	default:
+		t.Fatal("expected signal after PushBatch into empty queue")
+	}
+	select {
+	case <-q.Chan():
+		t.Fatal("expected only a single signal")
+	default:
+	}
+
+	// Pop 6 so head == 6, count == 4, cap == 16.
+	var dst [32]receivedPacket
+	require.Equal(t, 6, q.PopBatch(dst[:6]))
+	for i := 0; i < 6; i++ {
+		require.Equal(t, byte(i), dst[i].data[0])
+	}
+
+	// Push 8 more: tail wraps around without growing (4 + 8 = 12 <= 16).
+	// Queue was non-empty so no new signal should be emitted.
+	batch2 := make([]receivedPacket, 8)
+	for i := range batch2 {
+		batch2[i] = receivedPacket{data: []byte{byte(10 + i)}}
+	}
+	require.Equal(t, 8, q.PushBatch(batch2))
+	require.Equal(t, 12, q.Len())
+	select {
+	case <-q.Chan():
+		t.Fatal("PushBatch into non-empty queue should not emit extra signal")
+	default:
+	}
+
+	// Push 10 more while wrapped and partially full (count == 12, cap == 16 -> grows to 32).
+	batch3 := make([]receivedPacket, 10)
+	for i := range batch3 {
+		batch3[i] = receivedPacket{data: []byte{byte(18 + i)}}
+	}
+	require.Equal(t, 10, q.PushBatch(batch3))
+	require.Equal(t, 22, q.Len())
+
+	// Drain and verify exact FIFO ordering (6..27).
+	expected := byte(6)
+	for q.Len() > 0 {
+		got := q.PopBatch(dst[:7])
+		require.Greater(t, got, 0)
+		for i := 0; i < got; i++ {
+			require.Equal(t, expected, dst[i].data[0])
+			expected++
+		}
+	}
+	require.Equal(t, byte(28), expected)
+}
+
+func TestReceivedPacketQueuePushBatchOverflowReleasesBuffers(t *testing.T) {
+	var q receivedPacketQueue
+	q.init()
+
+	// Pre-fill close to maxReceivedPacketsCap.
+	const prefill = maxReceivedPacketsCap - 4
+	pre := make([]receivedPacket, prefill)
+	for i := range pre {
+		pre[i] = receivedPacket{data: []byte{byte(i)}}
+	}
+	require.Equal(t, prefill, q.PushBatch(pre))
+	require.Equal(t, prefill, q.Len())
+
+	// Drain initial signal.
+	<-q.Chan()
+
+	// Create 10 packets backed by real pooled packetBuffers; only 4 should fit
+	// and the remaining 6 overflow buffers must be released cleanly.
+	before, _, _ := PacketBufferPoolStats()
+	pkts := make([]receivedPacket, 10)
+	for i := range pkts {
+		buf := getPacketBuffer()
+		buf.Data = append(buf.Data, byte(i))
+		pkts[i] = receivedPacket{data: buf.Data, buffer: buf}
+	}
+	// Make one overflow buffer shared (refCount == 2) to verify Decrement/MaybeRelease
+	// does not panic and leaves refCount == 1 for the other owner.
+	sharedOverflow := pkts[9].buffer
+	sharedOverflow.Split()
+
+	pushed := q.PushBatch(pkts)
+	require.Equal(t, 4, pushed)
+	require.Equal(t, maxReceivedPacketsCap, q.Len())
+
+	// Shared overflow buffer should now have refCount == 1; releasing our ref must not panic.
+	sharedOverflow.Release()
+
+	// Release the 4 accepted buffers by draining the queue.
+	q.Drain(func(p receivedPacket) {
+		if p.buffer != nil {
+			p.buffer.Release()
+		}
+	})
+	after, _, _ := PacketBufferPoolStats()
+	require.Equal(t, before.InFlight(), after.InFlight(), "overflow buffers leaked on PushBatch")
+}

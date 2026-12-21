@@ -186,3 +186,87 @@ func TestSendQueueSendAfterStopReleasesBuffer(t *testing.T) {
 	after, _, _ := PacketBufferPoolStats()
 	require.Equal(t, before.InFlight(), after.InFlight(), "buffers leaked when Send called after Run stopped")
 }
+
+type mockBatchSendConn struct {
+	sendConn
+	batchCh chan [][]byte
+	err     error
+}
+
+func (m *mockBatchSendConn) canWriteBatch() bool { return true }
+
+func (m *mockBatchSendConn) WriteBatch(entries []queueEntry) error {
+	if m.err != nil {
+		return m.err
+	}
+	batch := make([][]byte, len(entries))
+	for i, e := range entries {
+		batch[i] = append([]byte(nil), e.buf.Data...)
+	}
+	m.batchCh <- batch
+	return nil
+}
+
+func TestSendQueueBatchDrainAndRelease(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	c := NewMockSendConn(mockCtrl)
+	mb := &mockBatchSendConn{
+		sendConn: c,
+		batchCh:  make(chan [][]byte, 4),
+	}
+	q := newSendQueue(mb)
+
+	before, _, _ := PacketBufferPoolStats()
+	// Enqueue 4 packets before starting Run() so they are drained in a single WriteBatch call.
+	for i := 0; i < 4; i++ {
+		q.Send(getPacketWithContents([]byte{byte('a' + i)}), 0, protocol.ECNNon)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+
+	select {
+	case got := <-mb.batchCh:
+		require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}, got)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for WriteBatch")
+	}
+
+	q.Close()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for Run exit")
+	}
+	after, _, _ := PacketBufferPoolStats()
+	require.Equal(t, before.InFlight(), after.InFlight(), "buffers leaked after WriteBatch")
+}
+
+func TestSendQueueBatchErrorReleasesAllBuffers(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	c := NewMockSendConn(mockCtrl)
+	mb := &mockBatchSendConn{
+		sendConn: c,
+		err:      errors.New("batch send failed"),
+	}
+	q := newSendQueue(mb)
+
+	before, _, _ := PacketBufferPoolStats()
+	for i := 0; i < 4; i++ {
+		q.Send(getPacketWithContents([]byte("payload")), 0, protocol.ECNNon)
+	}
+
+	errChan := make(chan error, 1)
+	go func() { errChan <- q.Run() }()
+
+	select {
+	case err := <-errChan:
+		require.EqualError(t, err, "batch send failed")
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+
+	after, _, _ := PacketBufferPoolStats()
+	require.Equal(t, before.InFlight(), after.InFlight(), "buffers leaked after WriteBatch error")
+}

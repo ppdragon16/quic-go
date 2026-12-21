@@ -48,10 +48,9 @@ type sendStream struct {
 	streamID protocol.StreamID
 	sender   streamSender
 
-	// RFC 9218 stream priority
-	urgency            int8
-	incremental        bool
-	priorityGeneration uint32
+	// RFC 9218 stream priority packed as (generation<<32 | incremental<<3 | urgency)
+	// so priority() is lock-free on the hot write/framer path.
+	priorityState atomic.Uint64
 
 	writeOffset protocol.ByteCount
 
@@ -88,6 +87,18 @@ var (
 	_ streamControlFrameGetter = &sendStream{}
 )
 
+func packStreamPriority(urgency int8, incremental bool, generation uint32) uint64 {
+	v := uint64(urgency) & 0x7
+	if incremental {
+		v |= 1 << 3
+	}
+	return v | (uint64(generation) << 32)
+}
+
+func unpackStreamPriority(v uint64) (urgency int8, incremental bool, generation uint32) {
+	return int8(v & 0x7), (v & (1 << 3)) != 0, uint32(v >> 32)
+}
+
 func newSendStream(
 	ctx context.Context,
 	streamID protocol.StreamID,
@@ -98,10 +109,9 @@ func newSendStream(
 		streamID:       streamID,
 		sender:         sender,
 		flowController: flowController,
-		urgency:        defaultUrgency,
-		incremental:    true,
 		writeChan:      make(chan struct{}, 1),
 	}
+	s.priorityState.Store(packStreamPriority(defaultUrgency, true, 0))
 	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
 	return s
 }
@@ -116,16 +126,20 @@ func (s *sendStream) StreamID() protocol.StreamID {
 // Within one urgency level, incremental streams are scheduled round-robin,
 // while non-incremental streams are scheduled in stream ID order.
 func (s *sendStream) SetPriority(urgency int8, incremental bool) {
-	var changed bool
-	s.mutex.Lock()
 	urgency = max(0, min(urgency, 7))
-	if s.urgency != urgency || s.incremental != incremental {
-		s.urgency = urgency
-		s.incremental = incremental
-		s.priorityGeneration++
-		changed = true
+	var changed bool
+	for {
+		old := s.priorityState.Load()
+		oldUrg, oldInc, oldGen := unpackStreamPriority(old)
+		if oldUrg == urgency && oldInc == incremental {
+			break
+		}
+		next := packStreamPriority(urgency, incremental, oldGen+1)
+		if s.priorityState.CompareAndSwap(old, next) {
+			changed = true
+			break
+		}
 	}
-	s.mutex.Unlock()
 
 	if changed {
 		// must be called without holding the mutex
@@ -134,9 +148,7 @@ func (s *sendStream) SetPriority(urgency int8, incremental bool) {
 }
 
 func (s *sendStream) priority() (urgency int8, incremental bool, generation uint32) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	return s.urgency, s.incremental, s.priorityGeneration
+	return unpackStreamPriority(s.priorityState.Load())
 }
 
 func (s *sendStream) Write(p []byte) (int, error) {
@@ -155,21 +167,26 @@ func (s *sendStream) Write(p []byte) (int, error) {
 
 func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error) {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
 
 	if s.finalError != nil {
 		if s.cancelled {
 			s.cancellationFlagged = true
 		}
-		return s.isNewlyCompleted(), 0, s.finalError
+		completed := s.isNewlyCompleted()
+		err := s.finalError
+		s.mutex.Unlock()
+		return completed, 0, err
 	}
 	if s.finishedWriting {
+		s.mutex.Unlock()
 		return false, 0, fmt.Errorf("write on closed stream %d", s.streamID)
 	}
 	if !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
+		s.mutex.Unlock()
 		return false, 0, errDeadline
 	}
 	if len(p) == 0 {
+		s.mutex.Unlock()
 		return false, 0, nil
 	}
 
@@ -217,6 +234,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 			deadline = s.deadline
 			if !deadline.IsZero() && !time.Now().Before(deadline) {
 				s.dataForWriting = nil
+				s.mutex.Unlock()
 				return false, bytesWritten, errDeadline
 			}
 			if s.dataForWriting == nil || s.finalError != nil {
@@ -237,8 +255,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 			notifiedSender = true
 		}
 		if copied {
-			s.mutex.Lock()
-			break
+			return false, bytesWritten, nil
 		}
 		if deadline.IsZero() {
 			<-s.writeChan
@@ -255,14 +272,19 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 	}
 
 	if bytesWritten == len(p) {
+		s.mutex.Unlock()
 		return false, bytesWritten, nil
 	}
 	if s.finalError != nil {
 		if s.cancelled {
 			s.cancellationFlagged = true
 		}
-		return s.isNewlyCompleted(), bytesWritten, s.finalError
+		completed := s.isNewlyCompleted()
+		err := s.finalError
+		s.mutex.Unlock()
+		return completed, bytesWritten, err
 	}
+	s.mutex.Unlock()
 	return false, bytesWritten, nil
 }
 

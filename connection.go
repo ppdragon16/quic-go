@@ -1463,6 +1463,17 @@ func (s *connection) handlePacket(p receivedPacket) {
 	}
 }
 
+// handlePacketBatch enqueues a batch of packets destined for this connection
+// in a single lock acquisition on receivedPackets.
+func (s *connection) handlePacketBatch(pkts []receivedPacket) {
+	pushed := s.receivedPackets.PushBatch(pkts)
+	if pushed < len(pkts) && s.tracer != nil && s.tracer.DroppedPacket != nil {
+		for i := pushed; i < len(pkts); i++ {
+			s.tracer.DroppedPacket(logging.PacketTypeNotDetermined, protocol.InvalidPacketNumber, pkts[i].Size(), logging.PacketDropDOSPrevention)
+		}
+	}
+}
+
 func (s *connection) handleConnectionCloseFrame(frame *wire.ConnectionCloseFrame) {
 	if frame.IsApplicationError {
 		s.closeRemote(&qerr.ApplicationError{
@@ -2048,7 +2059,7 @@ func (s *connection) sendPackets(now time.Time) error {
 func (s *connection) sendPacketsWithoutGSO(now time.Time) error {
 	for {
 		ecn := s.sentPacketHandler.ECNMode(true)
-		buf, _, moreToSend, err := s.appendOneShortHeaderPacketLazy(nil, false, s.maxPacketSize(), ecn, now)
+		buf, _, moreToSend, err := s.appendOneShortHeaderPacketLazy(nil, false, s.maxPacketSize(), false, ecn, now)
 		if err != nil {
 			if buf != nil {
 				buf.Release()
@@ -2111,14 +2122,15 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// it: a larger tail would make the kernel split that packet at
 			// segSize boundaries, emitting truncated garbage segments.
 			packSize := maxSize
-			if segSize > 0 && segSize < packSize {
+			cappedByGSO := segSize > 0 && segSize < packSize
+			if cappedByGSO {
 				packSize = segSize
 			}
 			var dontSendMore bool
 			var size protocol.ByteCount
 			var moreToSend bool
 			var err error
-			buf, size, moreToSend, err = s.appendOneShortHeaderPacketLazy(buf, true, packSize, ecn, now)
+			buf, size, moreToSend, err = s.appendOneShortHeaderPacketLazy(buf, true, packSize, cappedByGSO, ecn, now)
 			if err != nil {
 				if err != errNothingToPack {
 					if buf != nil {
@@ -2132,7 +2144,13 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 					}
 					return nil
 				}
-				dontSendMore = true
+				// If packSize was capped by an in-progress GSO segment size and
+				// more data (e.g. a larger DATAGRAM) is still queued, flush this
+				// GSO buffer and continue the outer loop at full maxSize instead
+				// of stranding the queued frame.
+				if !moreToSend {
+					dontSendMore = true
+				}
 			} else {
 				if segSize == 0 {
 					// The first packet of the batch determines the segment size.
@@ -2281,12 +2299,12 @@ func (s *connection) sendProbePacket(sendMode ackhandler.SendMode, now time.Time
 }
 
 type lazyPacketPacker interface {
-	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, bool, error)
+	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, cappedByGSO bool, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, bool, error)
 }
 
 // appendOneShortHeaderPacketLazy appends a new packet to buf, acquiring a new
 // packet buffer lazily only when buf is nil and there is data to pack.
-func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large bool, maxSize protocol.ByteCount, ecn protocol.ECN, now time.Time) (*packetBuffer, protocol.ByteCount, bool, error) {
+func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large bool, maxSize protocol.ByteCount, cappedByGSO bool, ecn protocol.ECN, now time.Time) (*packetBuffer, protocol.ByteCount, bool, error) {
 	var p shortHeaderPacket
 	var moreToSend bool
 	var err error
@@ -2295,7 +2313,7 @@ func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large boo
 		startLen = buf.Len()
 	}
 	if lp, ok := s.packer.(lazyPacketPacker); ok {
-		p, buf, moreToSend, err = lp.appendPacketLazy(buf, large, maxSize, now, s.version)
+		p, buf, moreToSend, err = lp.appendPacketLazy(buf, large, maxSize, cappedByGSO, now, s.version)
 	} else {
 		if buf == nil {
 			if large {
@@ -2305,10 +2323,12 @@ func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large boo
 			}
 		}
 		p, err = s.packer.AppendPacket(buf, maxSize, now, s.version)
-		moreToSend = true
+		if err == nil {
+			moreToSend = true
+		}
 	}
 	if err != nil {
-		return buf, 0, false, err
+		return buf, 0, moreToSend, err
 	}
 	size := buf.Len() - startLen
 	s.logShortHeaderPacket(p.DestConnID, p.Ack, p.Frames, p.StreamFrames, p.PacketNumber, p.PacketNumberLen, p.KeyPhase, ecn, size, false)

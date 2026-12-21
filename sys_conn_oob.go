@@ -198,11 +198,70 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		data:       payload,
 		buffer:     buffer,
 	}
+	if err := parsePacketOOB(&p, oob); err != nil {
+		buffer.Release()
+		return receivedPacket{}, err
+	}
+	return p, nil
+}
+
+// ReadPackets reads up to len(dst) packets from the current recvmmsg/ReadBatch
+// batch (fetching a new batch if exhausted) and populates dst[:n].
+func (c *oobConn) ReadPackets(dst []receivedPacket) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if int(c.readPos) == c.msgCount { // all messages read. Read the next batch of messages.
+		n, err := c.read.read(c, int(c.readPos))
+		if n == 0 || err != nil {
+			// Reset cursor so the next read reuses the already-allocated buffers
+			// in c.buffers instead of overwriting and leaking them.
+			c.readPos = 0
+			c.msgCount = 0
+			return 0, err
+		}
+		c.batchTime = time.Now()
+		c.msgCount = n
+		c.readPos = 0
+	}
+
+	avail := c.msgCount - int(c.readPos)
+	limit := min(avail, len(dst))
+	count := 0
+	for count < limit {
+		i := int(c.readPos)
+		payload, oob, addr := c.read.datagram(c, i)
+		buffer := c.buffers[i]
+		p := receivedPacket{
+			remoteAddr: addr,
+			rcvTime:    c.batchTime,
+			data:       payload,
+			buffer:     buffer,
+		}
+		if err := parsePacketOOB(&p, oob); err != nil {
+			if count > 0 {
+				// Deliver already-parsed packets first; the next call will
+				// encounter index i at count == 0 and surface err cleanly.
+				return count, nil
+			}
+			c.buffers[i] = nil
+			c.readPos++
+			buffer.Release()
+			return 0, err
+		}
+		c.buffers[i] = nil
+		c.readPos++
+		dst[count] = p
+		count++
+	}
+	return count, nil
+}
+
+func parsePacketOOB(p *receivedPacket, oob []byte) error {
 	for len(oob) > 0 {
 		hdr, body, remainder, err := unix.ParseOneSocketControlMessage(oob)
 		if err != nil {
-			buffer.Release()
-			return receivedPacket{}, err
+			return err
 		}
 		if hdr.Level == unix.IPPROTO_IP {
 			switch hdr.Type {
@@ -243,7 +302,7 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		}
 		oob = remainder
 	}
-	return p, nil
+	return nil
 }
 
 // releaseBuffers returns any parked batch receive buffers to the pool.

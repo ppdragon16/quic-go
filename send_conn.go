@@ -38,9 +38,15 @@ type rawSockaddrWriter interface {
 	writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, op *sendmsgOp) (int, error)
 }
 
+type rawBatchWriter interface {
+	canWriteBatch() bool
+	writePacketsRaw(entries []queueEntry, rem *resolvedRemote, packetInfoOOB []byte, op *sendmmsgOp) (int, error)
+}
+
 type sconn struct {
 	rawConn
-	rawWriter rawSockaddrWriter
+	rawWriter   rawSockaddrWriter
+	batchWriter rawBatchWriter
 
 	localAddr net.Addr
 	remote    atomic.Pointer[resolvedRemote]
@@ -61,8 +67,9 @@ type sconn struct {
 	// Only accessed from the sendQueue goroutine: every packet write goes
 	// through sendQueue.Run, so no synchronization is required.
 	wroteFirstPacket bool
-	// Exclusive sendmsgOp owned by the single sendQueue.Run goroutine.
-	sendOp sendmsgOp
+	// Exclusive sendmsgOp and sendmmsgOp owned by the single sendQueue.Run goroutine.
+	sendOp      sendmsgOp
+	sendBatchOp sendmmsgOp
 }
 
 var _ sendConn = &sconn{}
@@ -82,9 +89,14 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 	l := len(oob)
 	oob = append(oob, make([]byte, 64)...)[:l]
 	rw, _ := c.(rawSockaddrWriter)
+	var bw rawBatchWriter
+	if b, ok := c.(rawBatchWriter); ok && b.canWriteBatch() {
+		bw = b
+	}
 	sc := &sconn{
 		rawConn:       c,
 		rawWriter:     rw,
+		batchWriter:   bw,
 		localAddr:     localAddr,
 		packetInfoOOB: oob,
 		logger:        logger,
@@ -120,6 +132,91 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 		return nil
 	}
 	return err
+}
+
+func (c *sconn) canWriteBatch() bool {
+	return c.batchWriter != nil
+}
+
+func (c *sconn) writeSplitGSO(p []byte, rem *resolvedRemote, gsoSize uint16, ecn protocol.ECN) error {
+	if gsoSize == 0 {
+		_, err := c.writeOne(p, rem, c.packetInfoOOB, 0, ecn)
+		return err
+	}
+	for len(p) > 0 {
+		l := len(p)
+		if l > int(gsoSize) {
+			l = int(gsoSize)
+		}
+		if _, err := c.writeOne(p[:l], rem, c.packetInfoOOB, 0, ecn); err != nil {
+			return err
+		}
+		p = p[l:]
+	}
+	return nil
+}
+
+// WriteBatch transmits multiple queued packets in a single sendmmsg syscall on
+// Linux, handling partial sends, EMSGSIZE (MTU probe), and GSO fallback cleanly.
+func (c *sconn) WriteBatch(entries []queueEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	i := 0
+	if !c.wroteFirstPacket {
+		if err := c.Write(entries[0].buf.Data, entries[0].gsoSize, entries[0].ecn); err != nil && !isSendMsgSizeErr(err) {
+			return err
+		}
+		i = 1
+		if i == len(entries) {
+			return nil
+		}
+	}
+	rem := c.remote.Load()
+	if c.gotGSOError.Load() {
+		for _, e := range entries[i:] {
+			if e.gsoSize > 0 {
+				for ; i < len(entries); i++ {
+					if err := c.writeSplitGSO(entries[i].buf.Data, rem, entries[i].gsoSize, entries[i].ecn); err != nil && !isSendMsgSizeErr(err) {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+	}
+	for i < len(entries) {
+		if len(entries)-i == 1 {
+			if err := c.Write(entries[i].buf.Data, entries[i].gsoSize, entries[i].ecn); err != nil && !isSendMsgSizeErr(err) {
+				return err
+			}
+			return nil
+		}
+		sent, err := c.batchWriter.writePacketsRaw(entries[i:], rem, c.packetInfoOOB, &c.sendBatchOp)
+		i += sent
+		if err == nil {
+			return nil
+		}
+		if isSendMsgSizeErr(err) {
+			// Skip oversized datagram (e.g. Path MTU probe) and continue with remaining entries.
+			i++
+			continue
+		}
+		if entries[i].gsoSize > 0 && isGSOError(err) {
+			c.gotGSOError.Store(true)
+			if c.logger.Debug() {
+				c.logger.Debugf("GSO failed when sending to %s", rem.addr)
+			}
+			for ; i < len(entries); i++ {
+				if werr := c.writeSplitGSO(entries[i].buf.Data, rem, entries[i].gsoSize, entries[i].ecn); werr != nil && !isSendMsgSizeErr(werr) {
+					return werr
+				}
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *sconn) writeOne(p []byte, rem *resolvedRemote, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {

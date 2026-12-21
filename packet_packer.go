@@ -424,7 +424,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, now, v)
+			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, false, now, v)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -497,7 +497,7 @@ func (p *packetPacker) PackAckOnlyPacket(maxSize protocol.ByteCount, now time.Ti
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxSize, true, true, now, v)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxSize, true, true, false, now, v)
 	if pl.length == 0 {
 		return shortHeaderPacket{}, nil, errNothingToPack
 	}
@@ -526,6 +526,7 @@ func (p *packetPacker) appendPacketLazy(
 	buf *packetBuffer,
 	large bool,
 	maxPacketSize protocol.ByteCount,
+	cappedByGSO bool,
 	now time.Time,
 	v protocol.Version,
 ) (shortHeaderPacket, *packetBuffer, bool /* moreToSend */, error) {
@@ -536,8 +537,12 @@ func (p *packetPacker) appendPacketLazy(
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, now, v)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, cappedByGSO, now, v)
 	if pl.length == 0 {
+		if cappedByGSO {
+			hasMore := p.framer.HasData() || p.retransmissionQueue.HasAppData() || (p.datagramQueue != nil && p.datagramQueue.HasData())
+			return shortHeaderPacket{}, buf, hasMore, errNothingToPack
+		}
 		return shortHeaderPacket{}, buf, false, errNothingToPack
 	}
 	hasMoreDatagrams := p.datagramQueue != nil && p.datagramQueue.HasData()
@@ -549,7 +554,13 @@ func (p *packetPacker) appendPacketLazy(
 				paddingLen = 4 - protocol.ByteCount(pnLen) - pl.length
 			}
 			pktSize := hdrLen + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
-			if pktSize == maxPacketSize || (pl.datagram != nil && hasMoreDatagrams) {
+			useLarge := pktSize == maxPacketSize
+			if !useLarge && pl.datagram != nil && hasMoreDatagrams {
+				nextLen := p.datagramQueue.PeekNextLen(v)
+				maxNextPayload := pktSize - hdrLen - protocol.ByteCount(sealer.Overhead())
+				useLarge = nextLen > 0 && nextLen <= maxNextPayload
+			}
+			if useLarge {
 				buf = getLargePacketBuffer()
 			} else {
 				buf = getPacketBuffer()
@@ -577,7 +588,7 @@ func (p *packetPacker) appendPacket(
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, onlyAck, true, now, v)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, onlyAck, true, false, now, v)
 	if pl.length == 0 {
 		return shortHeaderPacket{}, errNothingToPack
 	}
@@ -687,27 +698,27 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(
 
 	hdr := p.getLongHeader(protocol.Encryption0RTT, v)
 	maxPayloadSize := maxPacketSize - hdr.GetLength(v) - protocol.ByteCount(sealer.Overhead())
-	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, now, v)
+	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, false, now, v)
 }
 
 func (p *packetPacker) maybeGetShortHeaderPacket(
 	sealer handshake.ShortHeaderSealer,
 	hdrLen, maxPacketSize protocol.ByteCount,
-	onlyAck, ackAllowed bool,
+	onlyAck, ackAllowed, cappedByGSO bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
-	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, ackAllowed, now, v)
+	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, ackAllowed, cappedByGSO, now, v)
 }
 
 func (p *packetPacker) maybeGetAppDataPacket(
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed bool,
+	onlyAck, ackAllowed, cappedByGSO bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
-	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, now, v)
+	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, cappedByGSO, now, v)
 
 	// check if we have anything to send.
 	// A queued DATAGRAM counts as something to send even though it no longer
@@ -747,7 +758,7 @@ func (p *packetPacker) maybeGetAppDataPacket(
 
 func (p *packetPacker) composeNextPacket(
 	maxFrameSize protocol.ByteCount,
-	onlyAck, ackAllowed bool,
+	onlyAck, ackAllowed, cappedByGSO bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
@@ -778,15 +789,18 @@ func (p *packetPacker) composeNextPacket(
 				pl.datagram = f
 				pl.length += size
 				p.datagramQueue.Pop()
-			} else if !hasAck {
-				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK.
+			} else if !hasAck && !cappedByGSO {
+				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK,
+				// and the packet size wasn't artificially capped by an in-progress GSO batch.
 				// Discard this frame. There's no point in retrying this in the next packet,
 				// as it's unlikely that the available packet size will increase.
 				// The frame was dropped, never packed: return it to the pool.
 				wire.PutDatagramFrame(f)
 				p.datagramQueue.Pop()
 			}
-			// If the DATAGRAM frame was too large and the packet contained an ACK, we'll try to send it out later.
+			// If the DATAGRAM frame was too large because the packet contained an ACK
+			// or because maxFrameSize was capped to the current GSO segment size,
+			// we'll try to send it out later at full maxPacketSize.
 		}
 	}
 
@@ -851,7 +865,7 @@ func (p *packetPacker) MaybePackProbePacket(
 		connID := p.getDestConnID()
 		pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 		hdrLen := wire.ShortHeaderLen(connID, pnLen)
-		pl := p.maybeGetAppDataPacket(maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, now, v)
+		pl := p.maybeGetAppDataPacket(maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, false, now, v)
 		if pl.length == 0 {
 			return nil, nil
 		}

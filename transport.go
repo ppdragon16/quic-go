@@ -511,10 +511,53 @@ func (t *Transport) close(e error) {
 	t.closeErr = e
 }
 
+const rxDemuxBatchSize = 32
+
+type batchPacketReader interface {
+	ReadPackets(dst []receivedPacket) (int, error)
+}
+
+type batchPacketHandler interface {
+	handlePacketBatch(pkts []receivedPacket)
+}
+
 func (t *Transport) listen(conn rawConn) {
 	defer close(t.listening)
 	if r, ok := conn.(interface{ releaseBuffers() }); ok {
 		defer r.releaseBuffers()
+	}
+
+	if br, ok := conn.(batchPacketReader); ok {
+		var batch [rxDemuxBatchSize]receivedPacket
+		for {
+			n, err := br.ReadPackets(batch[:])
+			if n > 0 {
+				t.handlePacketBatch(batch[:n])
+				clear(batch[:n])
+			}
+			if err != nil {
+				//nolint:staticcheck // SA1019 ignore this!
+				// TODO: This code is used to ignore wsa errors on Windows.
+				// Since net.Error.Temporary is deprecated as of Go 1.18, we should find a better solution.
+				// See https://github.com/daeuniverse/quic-go/issues/1737 for details.
+				if nerr, ok := err.(net.Error); ok && nerr.Temporary() {
+					t.mutex.Lock()
+					closed := t.closeErr != nil
+					t.mutex.Unlock()
+					if closed {
+						return
+					}
+					t.logger.Debugf("Temporary error reading from conn: %w", err)
+					continue
+				}
+				// Windows returns an error when receiving a UDP datagram that doesn't fit into the provided buffer.
+				if isRecvMsgSizeErr(err) {
+					continue
+				}
+				t.close(err)
+				return
+			}
+		}
 	}
 
 	for {
@@ -545,6 +588,67 @@ func (t *Transport) listen(conn rawConn) {
 	}
 }
 
+func (t *Transport) handlePacketBatch(pkts []receivedPacket) {
+	if len(pkts) == 1 {
+		t.handlePacket(pkts[0])
+		return
+	}
+	for i := 0; i < len(pkts); {
+		p := pkts[i]
+		if len(p.data) == 0 {
+			p.buffer.Release()
+			i++
+			continue
+		}
+		if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {
+			t.handleNonQUICPacket(p)
+			i++
+			continue
+		}
+		connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
+		if err != nil {
+			t.logger.Debugf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
+			if t.Tracer != nil && t.Tracer.DroppedPacket != nil {
+				t.Tracer.DroppedPacket(p.remoteAddr, logging.PacketTypeNotDetermined, p.Size(), logging.PacketDropHeaderParseError)
+			}
+			p.buffer.Release()
+			i++
+			continue
+		}
+
+		// Look up the handler once and coalesce any consecutive packets sharing
+		// the same connection ID so handlerMap.RLock and PushBatch run once per run.
+		handler, ok := t.handlerMap.Get(connID)
+		if !ok {
+			t.handleUnknownConnIDPacket(p, connID)
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(pkts) {
+			next := pkts[j]
+			if len(next.data) == 0 || (!wire.IsPotentialQUICPacket(next.data[0]) && !wire.IsLongHeaderPacket(next.data[0])) {
+				break
+			}
+			nextCID, err := wire.ParseConnectionID(next.data, t.connIDLen)
+			if err != nil || nextCID != connID {
+				break
+			}
+			j++
+		}
+		if j-i == 1 {
+			handler.handlePacket(p)
+		} else if bh, ok := handler.(batchPacketHandler); ok {
+			bh.handlePacketBatch(pkts[i:j])
+		} else {
+			for k := i; k < j; k++ {
+				handler.handlePacket(pkts[k])
+			}
+		}
+		i = j
+	}
+}
+
 func (t *Transport) handlePacket(p receivedPacket) {
 	if len(p.data) == 0 {
 		p.buffer.Release()
@@ -569,6 +673,10 @@ func (t *Transport) handlePacket(p receivedPacket) {
 		handler.handlePacket(p)
 		return
 	}
+	t.handleUnknownConnIDPacket(p, connID)
+}
+
+func (t *Transport) handleUnknownConnIDPacket(p receivedPacket, connID protocol.ConnectionID) {
 	// RFC 9000 section 10.3.1 requires that the stateless reset detection logic is run for both
 	// packets that cannot be associated with any connections, and for packets that can't be decrypted.
 	// We deviate from the RFC and ignore the latter: If a packet's connection ID is associated with an

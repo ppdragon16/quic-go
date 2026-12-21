@@ -75,6 +75,68 @@ func (q *receivedPacketQueue) Push(p receivedPacket) bool {
 	return true
 }
 
+// PushBatch enqueues as many packets from pkts as fit in the queue under a
+// single lock acquisition and wakes the consumer once if the queue transitioned
+// from empty to non-empty. Any overflow packets beyond maxReceivedPacketsCap
+// have their buffers released via Decrement/MaybeRelease. Returns the number
+// of packets enqueued.
+func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) int {
+	if len(pkts) == 0 {
+		return 0
+	}
+	q.mu.Lock()
+	avail := maxReceivedPacketsCap - q.count
+	n := min(len(pkts), avail)
+	wasEmpty := false
+	if n > 0 {
+		if q.count+n > len(q.buf) {
+			newCap := len(q.buf)
+			if newCap == 0 {
+				newCap = initReceivedPacketsCap
+			}
+			for newCap < q.count+n {
+				newCap *= 2
+			}
+			if newCap > maxReceivedPacketsCap {
+				newCap = maxReceivedPacketsCap
+			}
+			newBuf := make([]receivedPacket, newCap)
+			if q.count > 0 {
+				firstPart := len(q.buf) - q.head
+				if firstPart >= q.count {
+					copy(newBuf, q.buf[q.head:q.head+q.count])
+				} else {
+					copy(newBuf, q.buf[q.head:])
+					copy(newBuf[firstPart:], q.buf[:q.count-firstPart])
+				}
+			}
+			q.buf = newBuf
+			q.head = 0
+		}
+		wasEmpty = q.count == 0
+		mask := len(q.buf) - 1
+		tail := (q.head + q.count) & mask
+		first := min(n, len(q.buf)-tail)
+		copy(q.buf[tail:tail+first], pkts[:first])
+		if rem := n - first; rem > 0 {
+			copy(q.buf[:rem], pkts[first:n])
+		}
+		q.count += n
+		q.lenAtom.Store(int32(q.count))
+	}
+	q.mu.Unlock()
+	if wasEmpty {
+		q.Signal()
+	}
+	for i := n; i < len(pkts); i++ {
+		if b := pkts[i].buffer; b != nil {
+			b.Decrement()
+			b.MaybeRelease()
+		}
+	}
+	return n
+}
+
 func (q *receivedPacketQueue) Pop() (receivedPacket, bool) {
 	q.mu.Lock()
 	if q.count == 0 {

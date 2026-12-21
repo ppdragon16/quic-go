@@ -20,13 +20,20 @@ type queueEntry struct {
 	ecn     protocol.ECN
 }
 
+type batchSendConn interface {
+	canWriteBatch() bool
+	WriteBatch(entries []queueEntry) error
+}
+
 type sendQueue struct {
 	queue       chan queueEntry
 	closeCalled chan struct{} // closed when Close() is called
 	runStopped  chan struct{} // closed when the run loop returns
 	stopped     atomic.Bool   // fast-path mirror of runStopped to avoid per-packet selects
+	waiting     atomic.Bool   // set when caller awaits Available()
 	available   chan struct{}
 	conn        sendConn
+	batchConn   batchSendConn
 }
 
 var _ sender = &sendQueue{}
@@ -34,8 +41,13 @@ var _ sender = &sendQueue{}
 const sendQueueCapacity = 8
 
 func newSendQueue(conn sendConn) sender {
+	var bc batchSendConn
+	if b, ok := conn.(batchSendConn); ok && b.canWriteBatch() {
+		bc = b
+	}
 	return &sendQueue{
 		conn:        conn,
+		batchConn:   bc,
 		runStopped:  make(chan struct{}),
 		closeCalled: make(chan struct{}),
 		available:   make(chan struct{}, 1),
@@ -85,6 +97,13 @@ func (h *sendQueue) WouldBlock() bool {
 }
 
 func (h *sendQueue) Available() <-chan struct{} {
+	h.waiting.Swap(true)
+	if len(h.queue) < sendQueueCapacity {
+		select {
+		case h.available <- struct{}{}:
+		default:
+		}
+	}
 	return h.available
 }
 
@@ -94,6 +113,7 @@ func (h *sendQueue) Run() error {
 		close(h.runStopped)
 	}()
 	var shouldClose bool
+	var batch [sendQueueCapacity]queueEntry
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
@@ -104,33 +124,62 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
-				// This additional check enables:
-				// 1. Checking for "datagram too large" message from the kernel, as such,
-				// 2. Path MTU discovery,and
-				// 3. Eventual detection of loss PingFrame.
-				if !isSendMsgSizeErr(err) {
-					// Mark stopped BEFORE draining so any concurrent Send either
-					// sees stopped=true (and drains) or enqueues before our drain.
-					h.stopped.Store(true)
-					// Unrecoverable write error: release this buffer and the
-					// remaining queued buffers before stopping, otherwise they
-					// would be leaked (never sent and never released).
-					e.buf.Release()
-					for {
-						select {
-						case queued := <-h.queue:
-							queued.buf.Release()
-						default:
-							return err
-						}
+			batch[0] = e
+			n := 1
+			if h.batchConn != nil {
+			drainLoop:
+				for n < sendQueueCapacity {
+					select {
+					case next := <-h.queue:
+						batch[n] = next
+						n++
+					default:
+						break drainLoop
 					}
 				}
 			}
-			e.buf.Release()
-			select {
-			case h.available <- struct{}{}:
-			default:
+			var err error
+			if n == 1 {
+				err = h.conn.Write(batch[0].buf.Data, batch[0].gsoSize, batch[0].ecn)
+				// This additional check enables:
+				// 1. Checking for "datagram too large" message from the kernel, as such,
+				// 2. Path MTU discovery, and
+				// 3. Eventual detection of loss PingFrame.
+				if err != nil && isSendMsgSizeErr(err) {
+					err = nil
+				}
+			} else {
+				err = h.batchConn.WriteBatch(batch[:n])
+			}
+			if err != nil {
+				// Mark stopped BEFORE draining so any concurrent Send either
+				// sees stopped=true (and drains) or enqueues before our drain.
+				h.stopped.Store(true)
+				// Unrecoverable write error: release these buffers and the
+				// remaining queued buffers before stopping, otherwise they
+				// would be leaked (never sent and never released).
+				for i := 0; i < n; i++ {
+					batch[i].buf.Release()
+					batch[i] = queueEntry{}
+				}
+				for {
+					select {
+					case queued := <-h.queue:
+						queued.buf.Release()
+					default:
+						return err
+					}
+				}
+			}
+			for i := 0; i < n; i++ {
+				batch[i].buf.Release()
+				batch[i] = queueEntry{}
+			}
+			if h.waiting.Load() && h.waiting.Swap(false) {
+				select {
+				case h.available <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}

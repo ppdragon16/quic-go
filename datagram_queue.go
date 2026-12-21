@@ -237,6 +237,20 @@ func (h *datagramQueue) HasData() bool {
 	return h.sendLen.Load() > 0
 }
 
+// PeekNextLen returns the wire length of the next queued DATAGRAM frame,
+// or 0 if no frame is queued.
+func (h *datagramQueue) PeekNextLen(v protocol.Version) protocol.ByteCount {
+	if h.sendLen.Load() == 0 {
+		return 0
+	}
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	if h.sendQueue.Empty() {
+		return 0
+	}
+	return h.sendQueue.PeekFront().Length(v)
+}
+
 // Peek gets the next DATAGRAM frame for sending.
 // If actually sent out, Pop needs to be called before the next call to Peek.
 func (h *datagramQueue) Peek() *wire.DatagramFrame {
