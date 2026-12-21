@@ -93,24 +93,30 @@ func Parse(b []byte) (uint64 /* value */, int /* bytes consumed */, error) {
 	return uint64(b[7]) + uint64(b[6])<<8 + uint64(b[5])<<16 + uint64(b[4])<<24 + uint64(b[3])<<32 + uint64(b[2])<<40 + uint64(b[1])<<48 + uint64(b0)<<56, 8, nil
 }
 
+//go:noinline
+func panicVarIntOverflow(i uint64) {
+	panic(fmt.Sprintf("%#x doesn't fit into 62 bits", i))
+}
+
 // Append appends i in the QUIC varint format.
 func Append(b []byte, i uint64) []byte {
 	if i <= maxVarInt1 {
 		return append(b, uint8(i))
 	}
 	if i <= maxVarInt2 {
-		return append(b, []byte{uint8(i>>8) | 0x40, uint8(i)}...)
+		return append(b, uint8(i>>8)|0x40, uint8(i))
 	}
 	if i <= maxVarInt4 {
-		return append(b, []byte{uint8(i>>24) | 0x80, uint8(i >> 16), uint8(i >> 8), uint8(i)}...)
+		return append(b, uint8(i>>24)|0x80, uint8(i>>16), uint8(i>>8), uint8(i))
 	}
 	if i <= maxVarInt8 {
-		return append(b, []byte{
-			uint8(i>>56) | 0xc0, uint8(i >> 48), uint8(i >> 40), uint8(i >> 32),
-			uint8(i >> 24), uint8(i >> 16), uint8(i >> 8), uint8(i),
-		}...)
+		return append(b,
+			uint8(i>>56)|0xc0, uint8(i>>48), uint8(i>>40), uint8(i>>32),
+			uint8(i>>24), uint8(i>>16), uint8(i>>8), uint8(i),
+		)
 	}
-	panic(fmt.Sprintf("%#x doesn't fit into 62 bits", i))
+	panicVarIntOverflow(i)
+	return nil
 }
 
 // AppendWithLen append i in the QUIC varint format with the desired length.

@@ -456,9 +456,12 @@ func (p *ringPool[T]) putBatch(src []T) {
 	home.puts.Add(uint64(len(src)))
 	nowTick := poolCoarseTick.Load()
 
-	pushed := home.tryPutBatch(src, nowTick)
-	if pushed == len(src) {
-		return
+	pushed := 0
+	if int(home.nAtomic.Load()) < len(home.buf) {
+		pushed = home.tryPutBatch(src, nowTick)
+		if pushed == len(src) {
+			return
+		}
 	}
 	nShards := len(p.shards)
 	for off := 1; off < nShards && pushed < len(src); off++ {

@@ -453,7 +453,9 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	}
 
 	// After this point, we must not use ackedPackets any longer!
-	// We've already returned the buffers.
+	// We've already returned the buffers; clear the backing slice so pooled
+	// *packet pointers are not retained across idle periods.
+	clear(ackedPackets)
 	ackedPackets = nil //nolint:ineffassign // This is just to be on the safe side.
 
 	// Reset the pto_count unless the client is unsure if the server has validated the client's address.
