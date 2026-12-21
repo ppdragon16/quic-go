@@ -453,6 +453,30 @@ func TestPackConnectionClose1RTT(t *testing.T) {
 	require.Equal(t, "test error", ccf.ReasonPhrase)
 }
 
+func TestPackConnectionClose1RTTTruncatesWithOverhead(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(0x42), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(0x42))
+	tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+	tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysDropped)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+
+	const maxSize protocol.ByteCount = 1200
+	longReason := string(bytes.Repeat([]byte("x"), 2000))
+	p, err := tp.packer.PackConnectionClose(&qerr.TransportError{
+		ErrorCode:    qerr.InternalError,
+		ErrorMessage: longReason,
+	}, maxSize, protocol.Version1)
+	require.NoError(t, err)
+	require.LessOrEqual(t, protocol.ByteCount(len(p.buffer.Data)), maxSize)
+	require.LessOrEqual(t, p.shortHdrPacket.Length, maxSize)
+	require.Len(t, p.shortHdrPacket.Frames, 1)
+	ccf := p.shortHdrPacket.Frames[0].Frame.(*wire.ConnectionCloseFrame)
+	require.NotEmpty(t, ccf.ReasonPhrase)
+	require.Less(t, len(ccf.ReasonPhrase), len(longReason))
+}
+
 func TestPack1RTTPacketNothingToSend(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)

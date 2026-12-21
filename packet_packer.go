@@ -281,7 +281,7 @@ func (p *packetPacker) packConnectionClose(
 		if encLevel == protocol.Encryption1RTT {
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
-			size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, pl)
+			size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, pl) + protocol.ByteCount(sealer.Overhead())
 		} else {
 			hdr = p.getLongHeader(encLevel, v)
 			hdrs[i] = hdr
@@ -325,7 +325,7 @@ func (p *packetPacker) packConnectionClose(
 				payloads[i].length = ccfs[i].Length(v)
 			}
 			if encLevel == protocol.Encryption1RTT {
-				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, payloads[i])
+				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, payloads[i]) + protocol.ByteCount(sealers[i].Overhead())
 			} else {
 				size += p.longHeaderPacketLength(hdrs[i], payloads[i], v) + protocol.ByteCount(sealers[i].Overhead())
 			}
