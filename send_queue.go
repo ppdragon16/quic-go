@@ -158,10 +158,12 @@ func (h *sendQueue) Run() error {
 				// Unrecoverable write error: release these buffers and the
 				// remaining queued buffers before stopping, otherwise they
 				// would be leaked (never sent and never released).
+				var toRelease [sendQueueCapacity]*packetBuffer
 				for i := 0; i < n; i++ {
-					batch[i].buf.Release()
+					toRelease[i] = batch[i].buf
 					batch[i] = queueEntry{}
 				}
+				releasePacketBuffers(toRelease[:n])
 				for {
 					select {
 					case queued := <-h.queue:
@@ -171,9 +173,16 @@ func (h *sendQueue) Run() error {
 					}
 				}
 			}
-			for i := 0; i < n; i++ {
-				batch[i].buf.Release()
-				batch[i] = queueEntry{}
+			if n == 1 {
+				batch[0].buf.Release()
+				batch[0] = queueEntry{}
+			} else {
+				var toRelease [sendQueueCapacity]*packetBuffer
+				for i := 0; i < n; i++ {
+					toRelease[i] = batch[i].buf
+					batch[i] = queueEntry{}
+				}
+				releasePacketBuffers(toRelease[:n])
 			}
 			if h.waiting.Load() && h.waiting.Swap(false) {
 				select {

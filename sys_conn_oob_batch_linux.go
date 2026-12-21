@@ -83,14 +83,36 @@ func newOOBReadState(c OOBCapablePacketConn) oobReadState {
 	return r
 }
 
+func refillBatchBuffers(buffers *[batchSize]*packetBuffer, count int) {
+	missing := 0
+	for i := 0; i < count; i++ {
+		if buffers[i] == nil {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return
+	}
+	if missing == count {
+		getPacketBuffers(buffers[:count])
+		return
+	}
+	var tmp [batchSize]*packetBuffer
+	getPacketBuffers(tmp[:missing])
+	k := 0
+	for i := 0; i < count; i++ {
+		if buffers[i] == nil {
+			buffers[i] = tmp[k]
+			k++
+		}
+	}
+}
+
 func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
 	if !r.initialized {
+		refillBatchBuffers(&c.buffers, batchSize)
 		for i := 0; i < batchSize; i++ {
 			buffer := c.buffers[i]
-			if buffer == nil {
-				buffer = getPacketBuffer()
-				c.buffers[i] = buffer
-			}
 			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
 			hdr := &r.hs[i].Hdr
 			hdr.Name = &r.sockaddrs[i][0]
@@ -109,12 +131,9 @@ func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
 		// Only slots 0..refill-1 were filled by the previous recvmmsg and
 		// consumed by ReadPacket; remaining slots still hold pristine buffers
 		// and intact mmsghdr metadata.
+		refillBatchBuffers(&c.buffers, refill)
 		for i := 0; i < refill; i++ {
 			buffer := c.buffers[i]
-			if buffer == nil {
-				buffer = getPacketBuffer()
-				c.buffers[i] = buffer
-			}
 			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
 			hdr := &r.hs[i].Hdr
 			hdr.Namelen = sockaddrBufSize

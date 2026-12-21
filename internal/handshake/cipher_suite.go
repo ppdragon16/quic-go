@@ -51,7 +51,10 @@ func aeadAESGCMTLS13(key, nonceMask []byte) *xorNonceAEAD {
 		panic(err)
 	}
 
-	ret := &xorNonceAEAD{aead: aead}
+	ret := &xorNonceAEAD{
+		nonceMaskTail: binary.BigEndian.Uint64(nonceMask[4:]),
+		aead:          aead,
+	}
 	copy(ret.nonceMask[:], nonceMask)
 	copy(ret.workNonce[:4], nonceMask[:4])
 	return ret
@@ -66,7 +69,10 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) *xorNonceAEAD {
 		panic(err)
 	}
 
-	ret := &xorNonceAEAD{aead: aead}
+	ret := &xorNonceAEAD{
+		nonceMaskTail: binary.BigEndian.Uint64(nonceMask[4:]),
+		aead:          aead,
+	}
 	copy(ret.nonceMask[:], nonceMask)
 	copy(ret.workNonce[:4], nonceMask[:4])
 	return ret
@@ -75,9 +81,10 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) *xorNonceAEAD {
 // xorNonceAEAD wraps an AEAD by XORing in a fixed pattern to the nonce
 // before each call.
 type xorNonceAEAD struct {
-	nonceMask [aeadNonceLength]byte
-	workNonce [aeadNonceLength]byte
-	aead      cipher.AEAD
+	nonceMask     [aeadNonceLength]byte
+	nonceMaskTail uint64 // big-endian view of nonceMask[4:12] for fast PN XOR
+	workNonce     [aeadNonceLength]byte
+	aead          cipher.AEAD
 }
 
 func (f *xorNonceAEAD) NonceSize() int        { return 8 } // 64-bit sequence number
@@ -93,5 +100,19 @@ func (f *xorNonceAEAD) Seal(out, nonce, plaintext, additionalData []byte) []byte
 func (f *xorNonceAEAD) Open(out, nonce, ciphertext, additionalData []byte) ([]byte, error) {
 	v := binary.LittleEndian.Uint64(f.nonceMask[4:]) ^ binary.LittleEndian.Uint64(nonce)
 	binary.LittleEndian.PutUint64(f.workNonce[4:], v)
+	return f.aead.Open(out, f.workNonce[:], ciphertext, additionalData)
+}
+
+// SealPN seals with a QUIC packet number directly, avoiding intermediate
+// big-endian nonceBuf encode/decode round-trips.
+func (f *xorNonceAEAD) SealPN(out []byte, pn uint64, plaintext, additionalData []byte) []byte {
+	binary.BigEndian.PutUint64(f.workNonce[4:], f.nonceMaskTail^pn)
+	return f.aead.Seal(out, f.workNonce[:], plaintext, additionalData)
+}
+
+// OpenPN opens with a QUIC packet number directly, avoiding intermediate
+// big-endian nonceBuf encode/decode round-trips.
+func (f *xorNonceAEAD) OpenPN(out []byte, pn uint64, ciphertext, additionalData []byte) ([]byte, error) {
+	binary.BigEndian.PutUint64(f.workNonce[4:], f.nonceMaskTail^pn)
 	return f.aead.Open(out, f.workNonce[:], ciphertext, additionalData)
 }

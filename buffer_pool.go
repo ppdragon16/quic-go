@@ -132,6 +132,53 @@ func getPacketBuffer() *packetBuffer {
 	return buf
 }
 
+// getPacketBuffers fills dst with freshly-initialized packetBuffers using
+// batched shard pops to amortize mutex and atomic overhead across RX batches.
+func getPacketBuffers(dst []*packetBuffer) {
+	if len(dst) == 0 {
+		return
+	}
+	getBufferPool().getBatch(dst)
+	for _, buf := range dst {
+		buf.refCount = 1
+		buf.Data = buf.Data[:0]
+	}
+}
+
+// releasePacketBuffers decrements and releases a batch of packetBuffers back
+// to their respective pools, batching normal-sized buffers into a single
+// shard lock acquisition.
+func releasePacketBuffers(src []*packetBuffer) {
+	if len(src) == 0 {
+		return
+	}
+	var normal [sendQueueCapacity]*packetBuffer
+	nNormal := 0
+	for _, b := range src {
+		b.Decrement()
+		if b.refCount != 0 {
+			panic("packetBuffer refCount not zero")
+		}
+		b.udpAddr.Zone = ""
+		switch cap(b.Data) {
+		case protocol.MaxPacketBufferSize:
+			if nNormal < len(normal) {
+				normal[nNormal] = b
+				nNormal++
+			} else {
+				getBufferPool().put(b)
+			}
+		case protocol.MaxLargePacketBufferSize:
+			getLargeBufferPool().put(b)
+		default:
+			panic("putPacketBuffer called with packet of wrong size!")
+		}
+	}
+	if nNormal > 0 {
+		getBufferPool().putBatch(normal[:nNormal])
+	}
+}
+
 func getLargePacketBuffer() *packetBuffer {
 	buf := getLargeBufferPool().get()
 	buf.refCount = 1
@@ -289,6 +336,118 @@ func (s *ringShard[T]) pop() (T, bool) {
 	s.nAtomic.Store(int32(s.n))
 	s.mu.Unlock()
 	return e.v, true
+}
+
+// popBatch pops up to len(dst) newest (LIFO) objects under one shard lock.
+func (s *ringShard[T]) popBatch(dst []T) int {
+	if len(dst) == 0 || s.nAtomic.Load() == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	avail := s.n
+	if avail == 0 {
+		s.mu.Unlock()
+		return 0
+	}
+	take := min(len(dst), avail)
+	for i := 0; i < take; i++ {
+		idx := (s.head + s.n - 1) & s.mask
+		dst[i] = s.buf[idx].v
+		s.buf[idx] = ringEntry[T]{}
+		s.n--
+	}
+	s.nAtomic.Store(int32(s.n))
+	s.mu.Unlock()
+	return take
+}
+
+// getBatch fills dst from ring shards, overflow sync.Pool, or fresh allocations.
+func (p *ringPool[T]) getBatch(dst []T) {
+	if len(dst) == 0 {
+		return
+	}
+	homeIdx := p.pickShard()
+	home := &p.shards[homeIdx]
+	home.gets.Add(uint64(len(dst)))
+
+	filled := home.popBatch(dst)
+	if filled < len(dst) {
+		nShards := len(p.shards)
+		for off := 1; off < nShards && filled < len(dst); off++ {
+			s := &p.shards[(homeIdx+off)&int(p.shardMask)]
+			filled += s.popBatch(dst[filled:])
+		}
+	}
+	if filled > 0 {
+		home.ringHit.Add(uint64(filled))
+	}
+	if filled == len(dst) {
+		return
+	}
+	var poolHits, allocs uint64
+	for i := filled; i < len(dst); i++ {
+		if v := p.spool.Get(); v != nil {
+			dst[i] = v.(T)
+			poolHits++
+		} else {
+			dst[i] = p.newFn()
+			allocs++
+		}
+	}
+	if poolHits > 0 {
+		home.poolHit.Add(poolHits)
+	}
+	if allocs > 0 {
+		home.alloc.Add(allocs)
+	}
+}
+
+func (s *ringShard[T]) tryPutBatch(src []T, nowTick uint64, spool *sync.Pool) int {
+	if len(src) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	space := len(s.buf) - s.n
+	if space <= 0 {
+		s.mu.Unlock()
+		return 0
+	}
+	take := min(len(src), space)
+	for i := 0; i < take; i++ {
+		s.buf[(s.head+s.n)&s.mask] = ringEntry[T]{v: src[i], putTick: nowTick}
+		s.n++
+	}
+	s.nAtomic.Store(int32(s.n))
+	s.mu.Unlock()
+	return take
+}
+
+// putBatch returns all items in src to ring shards (or the overflow pool when full).
+func (p *ringPool[T]) putBatch(src []T) {
+	if len(src) == 0 {
+		return
+	}
+	homeIdx := p.pickShard()
+	home := &p.shards[homeIdx]
+	home.puts.Add(uint64(len(src)))
+	nowTick := poolCoarseTick.Load()
+
+	pushed := home.tryPutBatch(src, nowTick, &p.spool)
+	if pushed == len(src) {
+		return
+	}
+	nShards := len(p.shards)
+	for off := 1; off < nShards && pushed < len(src); off++ {
+		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
+		if int(s.nAtomic.Load()) < len(s.buf) {
+			pushed += s.tryPutBatch(src[pushed:], nowTick, &p.spool)
+		}
+	}
+	for i := pushed; i < len(src); i++ {
+		if !home.tryPut(src[i], nowTick, &p.spool) {
+			p.spool.Put(src[i])
+		}
+	}
 }
 
 func (s *ringShard[T]) tryPut(v T, nowTick uint64, spool *sync.Pool) bool {

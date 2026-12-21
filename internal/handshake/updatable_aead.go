@@ -2,8 +2,6 @@ package handshake
 
 import (
 	"crypto"
-	"crypto/cipher"
-	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -36,20 +34,20 @@ type updatableAEAD struct {
 
 	// Time when the keys should be dropped. Keys are dropped on the next call to Open().
 	prevRcvAEADExpiry time.Time
-	prevRcvAEAD       cipher.AEAD
+	prevRcvAEAD       *xorNonceAEAD
 
 	firstRcvdWithCurrentKey protocol.PacketNumber
 	firstSentWithCurrentKey protocol.PacketNumber
 	highestRcvdPN           protocol.PacketNumber // highest packet number received (which could be successfully unprotected)
 	numRcvdWithCurrentKey   uint64
 	numSentWithCurrentKey   uint64
-	rcvAEAD                 cipher.AEAD
-	sendAEAD                cipher.AEAD
+	rcvAEAD                 *xorNonceAEAD
+	sendAEAD                *xorNonceAEAD
 	// caches cipher.AEAD.Overhead(). This speeds up calls to Overhead().
 	aeadOverhead int
 
-	nextRcvAEAD           cipher.AEAD
-	nextSendAEAD          cipher.AEAD
+	nextRcvAEAD           *xorNonceAEAD
+	nextSendAEAD          *xorNonceAEAD
 	nextRcvTrafficSecret  []byte
 	nextSendTrafficSecret []byte
 
@@ -61,9 +59,6 @@ type updatableAEAD struct {
 	tracer  *logging.ConnectionTracer
 	logger  utils.Logger
 	version protocol.Version
-
-	// use a single slice to avoid allocations
-	nonceBuf []byte
 }
 
 var (
@@ -152,8 +147,7 @@ func (a *updatableAEAD) SetWriteKey(suite *cipherSuite, trafficSecret []byte) {
 	a.nextSendAEAD = nil
 }
 
-func (a *updatableAEAD) setAEADParameters(aead cipher.AEAD, suite *cipherSuite) {
-	a.nonceBuf = make([]byte, aead.NonceSize())
+func (a *updatableAEAD) setAEADParameters(aead *xorNonceAEAD, suite *cipherSuite) {
 	a.aeadOverhead = aead.Overhead()
 	a.suite = suite
 	switch suite.ID {
@@ -193,14 +187,13 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime time.Time, pn protocol.Pac
 			a.tracer.DroppedKey(a.keyPhase - 1)
 		}
 	}
-	binary.BigEndian.PutUint64(a.nonceBuf[len(a.nonceBuf)-8:], uint64(pn))
 	if kp != a.keyPhase.Bit() {
 		if a.keyPhase > 0 && a.firstRcvdWithCurrentKey == protocol.InvalidPacketNumber || pn < a.firstRcvdWithCurrentKey {
 			if a.prevRcvAEAD == nil {
 				return nil, ErrKeysDropped
 			}
 			// we updated the key, but the peer hasn't updated yet
-			dec, err := a.prevRcvAEAD.Open(dst, a.nonceBuf, src, ad)
+			dec, err := a.prevRcvAEAD.OpenPN(dst, uint64(pn), src, ad)
 			if err != nil {
 				err = ErrDecryptionFailed
 			}
@@ -210,7 +203,7 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime time.Time, pn protocol.Pac
 		if a.nextRcvAEAD == nil {
 			a.nextRcvAEAD = createAEAD(a.suite, a.nextRcvTrafficSecret, a.version)
 		}
-		dec, err := a.nextRcvAEAD.Open(dst, a.nonceBuf, src, ad)
+		dec, err := a.nextRcvAEAD.OpenPN(dst, uint64(pn), src, ad)
 		if err != nil {
 			return nil, ErrDecryptionFailed
 		}
@@ -232,9 +225,7 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime time.Time, pn protocol.Pac
 		a.firstRcvdWithCurrentKey = pn
 		return dec, err
 	}
-	// The AEAD we're using here will be the qtls.aeadAESGCM13.
-	// It uses the nonce provided here and XOR it with the IV.
-	dec, err := a.rcvAEAD.Open(dst, a.nonceBuf, src, ad)
+	dec, err := a.rcvAEAD.OpenPN(dst, uint64(pn), src, ad)
 	if err != nil {
 		return dec, ErrDecryptionFailed
 	}
@@ -259,10 +250,7 @@ func (a *updatableAEAD) Seal(dst, src []byte, pn protocol.PacketNumber, ad []byt
 		a.firstPacketNumber = pn
 	}
 	a.numSentWithCurrentKey++
-	binary.BigEndian.PutUint64(a.nonceBuf[len(a.nonceBuf)-8:], uint64(pn))
-	// The AEAD we're using here will be the qtls.aeadAESGCM13.
-	// It uses the nonce provided here and XOR it with the IV.
-	return a.sendAEAD.Seal(dst, a.nonceBuf, src, ad)
+	return a.sendAEAD.SealPN(dst, uint64(pn), src, ad)
 }
 
 func (a *updatableAEAD) SetLargestAcked(pn protocol.PacketNumber) error {
