@@ -92,8 +92,7 @@ func (h *ExtendedHeader) Append(b []byte, v protocol.Version) ([]byte, error) {
 	}
 
 	b = append(b, firstByte)
-	b = append(b, make([]byte, 4)...)
-	binary.BigEndian.PutUint32(b[len(b)-4:], uint32(h.Version))
+	b = binary.BigEndian.AppendUint32(b, uint32(h.Version))
 	b = append(b, uint8(h.DestConnectionID.Len()))
 	b = append(b, h.DestConnectionID.Bytes()...)
 	b = append(b, uint8(h.SrcConnectionID.Len()))
@@ -143,24 +142,23 @@ func (h *ExtendedHeader) Log(logger utils.Logger) {
 	logger.Debugf("\tLong Header{Type: %s, DestConnectionID: %s, SrcConnectionID: %s, %sPacketNumber: %d, PacketNumberLen: %d, Length: %d, Version: %s}", h.Type, h.DestConnectionID, h.SrcConnectionID, token, h.PacketNumber, h.PacketNumberLen, h.Length, h.Version)
 }
 
+//go:noinline
+func invalidPacketNumberLenErr(pnLen protocol.PacketNumberLen) error {
+	return fmt.Errorf("invalid packet number length: %d", pnLen)
+}
+
 func appendPacketNumber(b []byte, pn protocol.PacketNumber, pnLen protocol.PacketNumberLen) ([]byte, error) {
 	switch pnLen {
 	case protocol.PacketNumberLen1:
-		b = append(b, uint8(pn))
+		b = append(b, byte(pn))
 	case protocol.PacketNumberLen2:
-		buf := make([]byte, 2)
-		binary.BigEndian.PutUint16(buf, uint16(pn))
-		b = append(b, buf...)
+		b = append(b, byte(pn>>8), byte(pn))
 	case protocol.PacketNumberLen3:
-		buf := make([]byte, 4)
-		binary.BigEndian.PutUint32(buf, uint32(pn))
-		b = append(b, buf[1:]...)
+		b = append(b, byte(pn>>16), byte(pn>>8), byte(pn))
 	case protocol.PacketNumberLen4:
-		buf := make([]byte, 4)
-		binary.BigEndian.PutUint32(buf, uint32(pn))
-		b = append(b, buf...)
+		b = append(b, byte(pn>>24), byte(pn>>16), byte(pn>>8), byte(pn))
 	default:
-		return nil, fmt.Errorf("invalid packet number length: %d", pnLen)
+		return nil, invalidPacketNumberLenErr(pnLen)
 	}
 	return b, nil
 }

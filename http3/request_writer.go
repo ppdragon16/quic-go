@@ -38,8 +38,8 @@ func newRequestWriter() *requestWriter {
 
 func (w *requestWriter) WriteRequestHeader(str quic.Stream, req *http.Request, gzip bool) error {
 	// TODO: figure out how to add support for trailers
-	buf := &bytes.Buffer{}
-	if err := w.writeHeaders(buf, req, gzip); err != nil {
+	var buf bytes.Buffer
+	if err := w.writeHeaders(&buf, req, gzip); err != nil {
 		return err
 	}
 	if _, err := str.Write(buf.Bytes()); err != nil {
@@ -60,9 +60,12 @@ func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool)
 		return err
 	}
 
-	b := make([]byte, 0, 128)
-	b = (&headersFrame{Length: uint64(w.headerBuf.Len())}).Append(b)
-	if _, err := wr.Write(b); err != nil {
+	var hdrBuf [16]byte
+	hdr := (&headersFrame{Length: uint64(w.headerBuf.Len())}).Append(hdrBuf[:0])
+	if bb, ok := wr.(*bytes.Buffer); ok {
+		bb.Grow(len(hdr) + w.headerBuf.Len())
+	}
+	if _, err := wr.Write(hdr); err != nil {
 		return err
 	}
 	_, err := wr.Write(w.headerBuf.Bytes())
