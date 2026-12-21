@@ -395,12 +395,12 @@ func (s *baseServer) handlePacket(p receivedPacket) {
 		}
 		return
 	default:
-		if p.buffer != nil {
-			p.buffer.Release()
-		}
 		s.logger.Debugf("Dropping packet from %s (%d bytes). Server receive queue full.", p.remoteAddr, p.Size())
 		if s.tracer != nil && s.tracer.DroppedPacket != nil {
 			s.tracer.DroppedPacket(p.remoteAddr, logging.PacketTypeNotDetermined, p.Size(), logging.PacketDropDOSPrevention)
+		}
+		if p.buffer != nil {
+			p.buffer.Release()
 		}
 	}
 }
@@ -641,7 +641,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 
 	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
 		// Retry invalidates all 0-RTT packets sent.
-		delete(s.zeroRTTQueues, hdr.DestConnectionID)
+		s.deleteZeroRTTQueue(hdr.DestConnectionID)
 		select {
 		case s.retryQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
 		default:
@@ -659,7 +659,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		})
 		if err != nil {
 			s.logger.Debugf("Rejecting new connection due to GetConfigForClient callback")
-			delete(s.zeroRTTQueues, hdr.DestConnectionID)
+			s.deleteZeroRTTQueue(hdr.DestConnectionID)
 			select {
 			case s.connectionRefusedQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
 			default:
@@ -703,6 +703,9 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	}
 	connID, err := s.connIDGenerator.GenerateConnectionID()
 	if err != nil {
+		if p.buffer != nil {
+			p.buffer.Release()
+		}
 		return err
 	}
 	s.logger.Debugf("Changing connection ID to %s.", connID)
@@ -732,8 +735,15 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	// under normal circumstances the packet would just be routed to that connection.
 	// The only time this collision will occur if we receive the two Initial packets at the same time.
 	if added := s.connHandler.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
-		delete(s.zeroRTTQueues, hdr.DestConnectionID)
-		conn.closeWithTransportError(qerr.ConnectionRefused)
+		s.deleteZeroRTTQueue(hdr.DestConnectionID)
+		if realConn, ok := conn.(*connection); ok {
+			// A real connection's closeWithTransportError waits on ctx.Done(),
+			// which only closes when run() exits (also draining p.buffer).
+			go realConn.run()
+			go realConn.closeWithTransportError(qerr.ConnectionRefused)
+		} else {
+			conn.closeWithTransportError(qerr.ConnectionRefused)
+		}
 		return nil
 	}
 	// Pass queued 0-RTT to the newly established connection.
@@ -783,7 +793,21 @@ func (s *baseServer) handleNewConn(conn quicConn) {
 	}
 }
 
+func (s *baseServer) deleteZeroRTTQueue(cid protocol.ConnectionID) {
+	if q, ok := s.zeroRTTQueues[cid]; ok {
+		for _, p := range q.packets {
+			if p.buffer != nil {
+				p.buffer.Release()
+			}
+		}
+		delete(s.zeroRTTQueues, cid)
+	}
+}
+
 func (s *baseServer) sendRetry(p rejectedPacket) {
+	if p.buffer != nil {
+		defer p.buffer.Release()
+	}
 	if err := s.sendRetryPacket(p); err != nil {
 		s.logger.Debugf("Error sending Retry packet: %s", err)
 	}

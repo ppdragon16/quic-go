@@ -2569,6 +2569,11 @@ func TestConnectionVersionNegotiationInvalidPackets(t *testing.T) {
 
 	// unparseable, since it's missing 2 bytes
 	tracer.EXPECT().DroppedPacket(logging.PacketTypeVersionNegotiation, gomock.Any(), gomock.Any(), logging.PacketDropHeaderParseError)
+	vnp = getVersionNegotiationPacket(
+		tc.destConnID,
+		tc.srcConnID,
+		[]protocol.Version{1234, protocol.Version1},
+	)
 	vnp.data = vnp.data[:len(vnp.data)-2]
 	require.False(t, tc.conn.handlePacketImpl(vnp))
 }

@@ -29,6 +29,9 @@ func newClosedLocalConn(sendPacket func(net.Addr, packetInfo), logger utils.Logg
 }
 
 func (c *closedLocalConn) handlePacket(p receivedPacket) {
+	if p.buffer != nil {
+		defer p.buffer.Release()
+	}
 	n := c.counter.Add(1)
 	// exponential backoff
 	// only send a CONNECTION_CLOSE for the 1st, 2nd, 4th, 8th, 16th, ... packet arriving
@@ -36,7 +39,7 @@ func (c *closedLocalConn) handlePacket(p receivedPacket) {
 		return
 	}
 	c.logger.Debugf("Received %d packets after sending CONNECTION_CLOSE. Retransmitting.", n)
-	c.sendPacket(p.remoteAddr, p.info)
+	c.sendPacket(ownedNetAddr(p.remoteAddr), p.info)
 }
 
 func (c *closedLocalConn) destroy(error)                              {}
@@ -53,6 +56,10 @@ func newClosedRemoteConn() packetHandler {
 	return &closedRemoteConn{}
 }
 
-func (c *closedRemoteConn) handlePacket(receivedPacket)                {}
+func (c *closedRemoteConn) handlePacket(p receivedPacket) {
+	if p.buffer != nil {
+		p.buffer.Release()
+	}
+}
 func (c *closedRemoteConn) destroy(error)                              {}
 func (c *closedRemoteConn) closeWithTransportError(TransportErrorCode) {}

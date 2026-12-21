@@ -525,13 +525,22 @@ func (s *connection) run() error {
 	defer func() { s.ctxCancel(closeErr.err) }()
 
 	defer func() {
-		// Drain queued packets that will never be processed.
-		s.receivedPackets.Drain(func(p receivedPacket) {
+		releasePacket := func(p receivedPacket) {
 			if p.buffer != nil {
 				p.buffer.Decrement()
 				p.buffer.MaybeRelease()
 			}
-		})
+		}
+		// Drain queued packets that will never be processed.
+		s.receivedPackets.Drain(releasePacket)
+		for _, p := range s.undecryptablePackets {
+			releasePacket(p)
+		}
+		s.undecryptablePackets = nil
+		for _, p := range s.undecryptablePacketsToProcess {
+			releasePacket(p)
+		}
+		s.undecryptablePacketsToProcess = nil
 	}()
 
 	s.timer = *newTimer()
@@ -581,13 +590,19 @@ runLoop:
 		if len(s.undecryptablePacketsToProcess) > 0 {
 			queue := s.undecryptablePacketsToProcess
 			s.undecryptablePacketsToProcess = nil
-			for _, p := range queue {
+			for i, p := range queue {
 				if processed := s.handlePacketImpl(p); processed {
 					processedUndecryptablePacket = true
 				}
 				// Don't set timers and send packets if the packet made us close the connection.
 				select {
 				case closeErr = <-s.closeChan:
+					for _, rem := range queue[i+1:] {
+						if rem.buffer != nil {
+							rem.buffer.Decrement()
+							rem.buffer.MaybeRelease()
+						}
+					}
 					break runLoop
 				default:
 				}
@@ -809,7 +824,10 @@ func (s *connection) handleHandshakeComplete(now time.Time) error {
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
 	for _, p := range s.undecryptablePackets {
-		p.buffer.MaybeRelease()
+		if p.buffer != nil {
+			p.buffer.Decrement()
+			p.buffer.MaybeRelease()
+		}
 	}
 	s.undecryptablePackets = nil
 
@@ -870,12 +888,17 @@ func (s *connection) handlePacketImpl(rp receivedPacket) bool {
 
 	if wire.IsVersionNegotiationPacket(rp.data) {
 		s.handleVersionNegotiationPacket(rp)
+		if rp.buffer != nil {
+			rp.buffer.Decrement()
+			rp.buffer.MaybeRelease()
+		}
 		return false
 	}
 
 	var counter uint8
 	var lastConnID protocol.ConnectionID
 	var processed bool
+	var dispatched bool
 	data := rp.data
 	p := rp
 	for len(data) > 0 {
@@ -934,6 +957,7 @@ func (s *connection) handlePacketImpl(rp receivedPacket) bool {
 			}
 
 			p.data = packetData
+			dispatched = true
 
 			if wasProcessed := s.handleLongHeaderPacket(p, hdr); wasProcessed {
 				processed = true
@@ -943,6 +967,7 @@ func (s *connection) handlePacketImpl(rp receivedPacket) bool {
 			if counter > 0 {
 				p.buffer.Split()
 			}
+			dispatched = true
 			if wasProcessed := s.handleShortHeaderPacket(p); wasProcessed {
 				processed = true
 			}
@@ -957,6 +982,9 @@ func (s *connection) handlePacketImpl(rp receivedPacket) bool {
 		s.conn.SetRemoteAddr(rp.remoteAddr)
 	}
 
+	if !dispatched && p.buffer != nil {
+		p.buffer.Decrement()
+	}
 	p.buffer.MaybeRelease()
 	return processed
 }
@@ -1087,8 +1115,7 @@ func (s *connection) handleUnpackError(err error, p receivedPacket, pt logging.P
 	case handshake.ErrKeysNotYetAvailable:
 		// Sealer for this encryption level not yet available.
 		// Try again later.
-		s.tryQueueingUndecryptablePacket(p, pt)
-		return true
+		return s.tryQueueingUndecryptablePacket(p, pt)
 	case wire.ErrInvalidReservedBits:
 		s.closeLocal(&qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
@@ -2484,7 +2511,8 @@ func (s *connection) scheduleSending() {
 
 // tryQueueingUndecryptablePacket queues a packet for which we're missing the decryption keys.
 // The logging.PacketType is only used for logging purposes.
-func (s *connection) tryQueueingUndecryptablePacket(p receivedPacket, pt logging.PacketType) {
+// It returns true if the packet was queued (retaining p.buffer), or false if it was dropped.
+func (s *connection) tryQueueingUndecryptablePacket(p receivedPacket, pt logging.PacketType) bool {
 	if s.handshakeComplete {
 		panic("shouldn't queue undecryptable packets after handshake completion")
 	}
@@ -2493,13 +2521,14 @@ func (s *connection) tryQueueingUndecryptablePacket(p receivedPacket, pt logging
 			s.tracer.DroppedPacket(pt, protocol.InvalidPacketNumber, p.Size(), logging.PacketDropDOSPrevention)
 		}
 		s.logger.Infof("Dropping undecryptable packet (%d bytes). Undecryptable packet queue full.", p.Size())
-		return
+		return false
 	}
 	s.logger.Infof("Queueing packet (%d bytes) for later decryption", p.Size())
 	if s.tracer != nil && s.tracer.BufferedPacket != nil {
 		s.tracer.BufferedPacket(pt, p.Size())
 	}
 	s.undecryptablePackets = append(s.undecryptablePackets, p)
+	return true
 }
 
 func (s *connection) queueControlFrame(f wire.Frame) {
