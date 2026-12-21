@@ -2394,6 +2394,9 @@ func (s *connection) sendPackedCoalescedPacket(packet *coalescedPacket, ecn prot
 			// On the client side, Initial keys are dropped as soon as the first Handshake packet is sent.
 			// See Section 4.9.1 of RFC 9001.
 			if err := s.dropEncryptionLevel(protocol.EncryptionInitial, now); err != nil {
+				if packet.buffer != nil {
+					packet.buffer.Release()
+				}
 				return err
 			}
 		}
@@ -2432,9 +2435,14 @@ func (s *connection) sendConnectionClose(e error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if packet.buffer != nil {
+		defer packet.buffer.Release()
+	}
 	ecn := s.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket())
 	s.logCoalescedPacket(packet, ecn)
-	return packet.buffer.Data, s.conn.Write(packet.buffer.Data, 0, ecn)
+	data := make([]byte, len(packet.buffer.Data))
+	copy(data, packet.buffer.Data)
+	return data, s.conn.Write(data, 0, ecn)
 }
 
 func (s *connection) maxPacketSize() protocol.ByteCount {

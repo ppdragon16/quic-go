@@ -299,7 +299,18 @@ func newServer(
 }
 
 func (s *baseServer) run() {
-	defer close(s.running)
+	defer func() {
+		for _, q := range s.zeroRTTQueues {
+			for _, p := range q.packets {
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			}
+		}
+		clear(s.zeroRTTQueues)
+		s.drainReceivedPackets()
+		close(s.running)
+	}()
 	for {
 		select {
 		case <-s.errorChan:
@@ -317,7 +328,44 @@ func (s *baseServer) run() {
 	}
 }
 
+func (s *baseServer) drainReceivedPackets() {
+	for {
+		select {
+		case p := <-s.receivedPackets:
+			if p.buffer != nil {
+				p.buffer.Release()
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (s *baseServer) runSendQueue() {
+	defer func() {
+		for {
+			select {
+			case p := <-s.versionNegotiationQueue:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			case p := <-s.invalidTokenQueue:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			case p := <-s.connectionRefusedQueue:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			case p := <-s.retryQueue:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			default:
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-s.running:
@@ -376,6 +424,7 @@ func (s *baseServer) close(e error, notifyOnClose bool) {
 	if notifyOnClose {
 		s.onClose()
 	}
+	s.drainReceivedPackets()
 	// wait until all handshakes in flight have terminated
 	s.handshakingCount.Wait()
 	close(s.stopAccepting)
@@ -387,6 +436,14 @@ func (s *baseServer) Addr() net.Addr {
 }
 
 func (s *baseServer) handlePacket(p receivedPacket) {
+	select {
+	case <-s.errorChan:
+		if p.buffer != nil {
+			p.buffer.Release()
+		}
+		return
+	default:
+	}
 	select {
 	case s.receivedPackets <- p:
 	case <-s.errorChan:
@@ -654,7 +711,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	config := s.config
 	if s.config.GetConfigForClient != nil {
 		conf, err := s.config.GetConfigForClient(&ClientHelloInfo{
-			RemoteAddr:   p.remoteAddr,
+			RemoteAddr:   ownedNetAddr(p.remoteAddr),
 			AddrVerified: clientAddrVerified,
 		})
 		if err != nil {
@@ -703,6 +760,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	}
 	connID, err := s.connIDGenerator.GenerateConnectionID()
 	if err != nil {
+		cancel(err)
 		if p.buffer != nil {
 			p.buffer.Release()
 		}
@@ -737,10 +795,21 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	if added := s.connHandler.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
 		s.deleteZeroRTTQueue(hdr.DestConnectionID)
 		if realConn, ok := conn.(*connection); ok {
-			// A real connection's closeWithTransportError waits on ctx.Done(),
-			// which only closes when run() exits (also draining p.buffer).
-			go realConn.run()
-			go realConn.closeWithTransportError(qerr.ConnectionRefused)
+			// Never run realConn or touch s.connHandler: realConn's connIDGenerator
+			// holds hdr.DestConnectionID (which already maps to a live connection),
+			// so handleCloseError -> ReplaceWithClosed would overwrite and kill it.
+			// Drain p from realConn without releasing its buffer, clean up the
+			// never-started connection, and reject via connectionRefusedQueue.
+			_, _ = realConn.receivedPackets.Pop()
+			_ = realConn.cryptoStreamHandler.Close()
+			cancel(&qerr.TransportError{ErrorCode: qerr.ConnectionRefused})
+			select {
+			case s.connectionRefusedQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
+			default:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			}
 		} else {
 			conn.closeWithTransportError(qerr.ConnectionRefused)
 		}

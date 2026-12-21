@@ -78,7 +78,7 @@ func (c *oobConn) canWriteBatch() bool {
 // SYS_SENDMMSG, reusing rem.saBuf and looping on partial returns / EAGAIN.
 // It returns the number of entries transmitted before completion or error.
 func (c *oobConn) writePacketsRaw(entries []queueEntry, rem *resolvedRemote, packetInfoOOB []byte, op *sendmmsgOp) (int, error) {
-	if rem.udpAddr == nil {
+	if rem == nil || rem.udpAddr == nil {
 		return 0, errors.New("quic: oobConn.WritePacket: address is not a *net.UDPAddr")
 	}
 	if len(entries) == 0 {

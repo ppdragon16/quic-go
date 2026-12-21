@@ -377,7 +377,7 @@ func preMarshalSockaddr(udpAddr *net.UDPAddr) (saBuf [28]byte, salen int, isIPv4
 // already been pre-marshaled in SetRemoteAddr and the caller owns an exclusive
 // sendmsgOp (avoiding per-packet sendmsgOpPool, marshalSockaddr, and IP.To4()).
 func (c *oobConn) writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, op *sendmsgOp) (int, error) {
-	if rem.udpAddr == nil {
+	if rem == nil || rem.udpAddr == nil {
 		return 0, errors.New("quic: oobConn.WritePacket: address is not a *net.UDPAddr")
 	}
 

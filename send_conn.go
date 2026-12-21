@@ -117,7 +117,11 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 		// disable GSO for future calls
 		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
-			c.logger.Debugf("GSO failed when sending to %s", rem.addr)
+			var addr net.Addr
+			if rem != nil {
+				addr = rem.addr
+			}
+			c.logger.Debugf("GSO failed when sending to %s", addr)
 		}
 		// send out the packets one by one
 		for len(p) > 0 {
@@ -227,7 +231,11 @@ func (c *sconn) writeOne(p []byte, rem *resolvedRemote, oob []byte, gsoSize uint
 	if c.rawWriter != nil {
 		return c.rawWriter.writePacketRaw(p, rem, oob, gsoSize, ecn, &c.sendOp)
 	}
-	return c.WritePacket(p, rem.addr, oob, gsoSize, ecn)
+	var addr net.Addr
+	if rem != nil {
+		addr = rem.addr
+	}
+	return c.WritePacket(p, addr, oob, gsoSize, ecn)
 }
 
 func (c *sconn) writePacket(p []byte, rem *resolvedRemote, oob []byte, gsoSize uint16, ecn protocol.ECN) error {

@@ -537,7 +537,11 @@ func (p *packetPacker) appendPacketLazy(
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, cappedByGSO, now, v)
+	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
+	var pl payload
+	if maxPayloadSize > 0 && maxPayloadSize >= 4-protocol.ByteCount(pnLen) {
+		pl = p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, !cappedByGSO, cappedByGSO, now, v)
+	}
 	if pl.length == 0 {
 		if cappedByGSO {
 			hasMore := p.framer.HasData() || p.retransmissionQueue.HasAppData() || (p.datagramQueue != nil && p.datagramQueue.HasData())
@@ -718,6 +722,9 @@ func (p *packetPacker) maybeGetAppDataPacket(
 	now time.Time,
 	v protocol.Version,
 ) payload {
+	if maxPayloadSize <= 0 {
+		return payload{}
+	}
 	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, cappedByGSO, now, v)
 
 	// check if we have anything to send.

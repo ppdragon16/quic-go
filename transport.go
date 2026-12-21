@@ -439,6 +439,18 @@ func (t *Transport) enqueueClosePacket(p closePacket) {
 }
 
 func (t *Transport) runSendQueue() {
+	defer func() {
+		for {
+			select {
+			case p := <-t.statelessResetQueue:
+				if p.buffer != nil {
+					p.buffer.Release()
+				}
+			default:
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-t.listening:
