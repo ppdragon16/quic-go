@@ -320,7 +320,7 @@ func (t *Transport) doDial(
 		if t.handlerMap.Add(srcConnID, conn) {
 			break
 		}
-		if attempt+1 >= maxCIDRetries {
+		if srcConnID.Len() == 0 || attempt+1 >= maxCIDRetries {
 			t.mutex.Unlock()
 			if tracer != nil && tracer.Close != nil {
 				tracer.Close()
@@ -372,6 +372,9 @@ func (t *Transport) doDial(
 		}
 		return nil, context.Cause(ctx)
 	case params := <-recreateChan:
+		if h, ok := t.handlerMap.Get(srcConnID); ok && h == conn {
+			t.handlerMap.Remove(srcConnID)
+		}
 		return t.doDial(ctx,
 			sendConn,
 			tlsConf,
