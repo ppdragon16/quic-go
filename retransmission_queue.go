@@ -74,12 +74,21 @@ func (q *retransmissionQueue) addAppData(f wire.Frame) {
 	q.appData = append(q.appData, f)
 }
 
+func popFront[T any](s []T) []T {
+	var zero T
+	s[0] = zero
+	if len(s) == 1 {
+		return s[:0]
+	}
+	return s[1:]
+}
+
 func (q *retransmissionQueue) GetInitialFrame(maxLen protocol.ByteCount, v protocol.Version) wire.Frame {
 	if len(q.initialCryptoData) > 0 {
 		f := q.initialCryptoData[0]
 		newFrame, needsSplit := f.MaybeSplitOffFrame(maxLen, v)
 		if newFrame == nil && !needsSplit { // the whole frame fits
-			q.initialCryptoData = q.initialCryptoData[1:]
+			q.initialCryptoData = popFront(q.initialCryptoData)
 			return f
 		}
 		if newFrame != nil { // frame was split. Leave the original frame in the queue.
@@ -93,7 +102,7 @@ func (q *retransmissionQueue) GetInitialFrame(maxLen protocol.ByteCount, v proto
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.initial = q.initial[1:]
+	q.initial = popFront(q.initial)
 	return f
 }
 
@@ -102,7 +111,7 @@ func (q *retransmissionQueue) GetHandshakeFrame(maxLen protocol.ByteCount, v pro
 		f := q.handshakeCryptoData[0]
 		newFrame, needsSplit := f.MaybeSplitOffFrame(maxLen, v)
 		if newFrame == nil && !needsSplit { // the whole frame fits
-			q.handshakeCryptoData = q.handshakeCryptoData[1:]
+			q.handshakeCryptoData = popFront(q.handshakeCryptoData)
 			return f
 		}
 		if newFrame != nil { // frame was split. Leave the original frame in the queue.
@@ -116,7 +125,7 @@ func (q *retransmissionQueue) GetHandshakeFrame(maxLen protocol.ByteCount, v pro
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.handshake = q.handshake[1:]
+	q.handshake = popFront(q.handshake)
 	return f
 }
 
@@ -128,7 +137,7 @@ func (q *retransmissionQueue) GetAppDataFrame(maxLen protocol.ByteCount, v proto
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.appData = q.appData[1:]
+	q.appData = popFront(q.appData)
 	return f
 }
 
