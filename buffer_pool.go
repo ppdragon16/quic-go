@@ -402,7 +402,7 @@ func (p *ringPool[T]) getBatch(dst []T) {
 	}
 }
 
-func (s *ringShard[T]) tryPutBatch(src []T, nowTick uint64, spool *sync.Pool) int {
+func (s *ringShard[T]) tryPutBatch(src []T, nowTick uint64) int {
 	if len(src) == 0 {
 		return 0
 	}
@@ -432,7 +432,7 @@ func (p *ringPool[T]) putBatch(src []T) {
 	home.puts.Add(uint64(len(src)))
 	nowTick := poolCoarseTick.Load()
 
-	pushed := home.tryPutBatch(src, nowTick, &p.spool)
+	pushed := home.tryPutBatch(src, nowTick)
 	if pushed == len(src) {
 		return
 	}
@@ -440,12 +440,17 @@ func (p *ringPool[T]) putBatch(src []T) {
 	for off := 1; off < nShards && pushed < len(src); off++ {
 		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
 		if int(s.nAtomic.Load()) < len(s.buf) {
-			pushed += s.tryPutBatch(src[pushed:], nowTick, &p.spool)
+			pushed += s.tryPutBatch(src[pushed:], nowTick)
 		}
 	}
 	for i := pushed; i < len(src); i++ {
 		if !home.tryPut(src[i], nowTick, &p.spool) {
-			p.spool.Put(src[i])
+			// Home shard is full with a non-expired head; send all remaining
+			// entries directly to the overflow pool without re-locking home.mu.
+			for j := i; j < len(src); j++ {
+				p.spool.Put(src[j])
+			}
+			return
 		}
 	}
 }

@@ -21,6 +21,7 @@ type receivedPacketQueue struct {
 	buf     []receivedPacket
 	head    int
 	count   int
+	closed  bool
 	lenAtom atomic.Int32
 	notify  chan struct{}
 }
@@ -46,7 +47,7 @@ func (q *receivedPacketQueue) Signal() {
 
 func (q *receivedPacketQueue) Push(p receivedPacket) bool {
 	q.mu.Lock()
-	if q.count >= maxReceivedPacketsCap {
+	if q.closed || q.count >= maxReceivedPacketsCap {
 		q.mu.Unlock()
 		return false
 	}
@@ -85,6 +86,16 @@ func (q *receivedPacketQueue) PushBatch(pkts []receivedPacket) int {
 		return 0
 	}
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		for i := range pkts {
+			if b := pkts[i].buffer; b != nil {
+				b.Decrement()
+				b.MaybeRelease()
+			}
+		}
+		return 0
+	}
 	avail := maxReceivedPacketsCap - q.count
 	n := min(len(pkts), avail)
 	wasEmpty := false
@@ -181,6 +192,7 @@ func (q *receivedPacketQueue) PopBatch(dst []receivedPacket) int {
 
 func (q *receivedPacketQueue) Drain(release func(receivedPacket)) {
 	q.mu.Lock()
+	q.closed = true
 	for q.count > 0 {
 		p := q.buf[q.head]
 		q.buf[q.head] = receivedPacket{}

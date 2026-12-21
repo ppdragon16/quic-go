@@ -213,7 +213,11 @@ func (c *sconn) WriteBatch(entries []queueEntry) error {
 		if i < len(entries) && entries[i].gsoSize > 0 && isGSOError(err) {
 			c.gotGSOError.Store(true)
 			if c.logger.Debug() {
-				c.logger.Debugf("GSO failed when sending to %s", rem.addr)
+				var addr net.Addr
+				if rem != nil {
+					addr = rem.addr
+				}
+				c.logger.Debugf("GSO failed when sending to %s", addr)
 			}
 			for ; i < len(entries); i++ {
 				if werr := c.writeSplitGSO(entries[i].buf.Data, rem, entries[i].gsoSize, entries[i].ecn); werr != nil && !isSendMsgSizeErr(werr) {

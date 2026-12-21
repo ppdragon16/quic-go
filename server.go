@@ -760,6 +760,9 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	}
 	connID, err := s.connIDGenerator.GenerateConnectionID()
 	if err != nil {
+		if tracer != nil && tracer.Close != nil {
+			tracer.Close()
+		}
 		cancel(err)
 		if p.buffer != nil {
 			p.buffer.Release()
@@ -802,6 +805,9 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			// never-started connection, and reject via connectionRefusedQueue.
 			_, _ = realConn.receivedPackets.Pop()
 			_ = realConn.cryptoStreamHandler.Close()
+			if tracer != nil && tracer.Close != nil {
+				tracer.Close()
+			}
 			cancel(&qerr.TransportError{ErrorCode: qerr.ConnectionRefused})
 			select {
 			case s.connectionRefusedQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
@@ -924,7 +930,9 @@ func (s *baseServer) sendRetryPacket(p rejectedPacket) error {
 }
 
 func (s *baseServer) maybeSendInvalidToken(p rejectedPacket) {
-	defer p.buffer.Release()
+	if p.buffer != nil {
+		defer p.buffer.Release()
+	}
 
 	// Only send INVALID_TOKEN if we can unprotect the packet.
 	// This makes sure that we won't send it for packets that were corrupted.
@@ -956,7 +964,9 @@ func (s *baseServer) maybeSendInvalidToken(p rejectedPacket) {
 }
 
 func (s *baseServer) sendConnectionRefused(p rejectedPacket) {
-	defer p.buffer.Release()
+	if p.buffer != nil {
+		defer p.buffer.Release()
+	}
 	sealer, _ := handshake.NewInitialAEAD(p.hdr.DestConnectionID, protocol.PerspectiveServer, p.hdr.Version)
 	if err := s.sendError(p.remoteAddr, p.hdr, sealer, qerr.ConnectionRefused, p.info); err != nil {
 		s.logger.Debugf("Error sending CONNECTION_REFUSED error: %s", err)
@@ -1019,7 +1029,9 @@ func (s *baseServer) enqueueVersionNegotiationPacket(p receivedPacket) (bufferIn
 }
 
 func (s *baseServer) maybeSendVersionNegotiationPacket(p receivedPacket) {
-	defer p.buffer.Release()
+	if p.buffer != nil {
+		defer p.buffer.Release()
+	}
 
 	v, err := wire.ParseVersion(p.data)
 	if err != nil {
