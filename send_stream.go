@@ -619,6 +619,7 @@ func (s *sendStream) closeForShutdown(err error) {
 		return
 	}
 	s.closedForShutdown = true
+	s.queuedResetStreamFrame = nil
 	s.releaseOwnedBuffers()
 	if s.finalError == nil && !s.finishedWriting {
 		s.finalError = err

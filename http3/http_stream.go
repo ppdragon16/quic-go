@@ -90,13 +90,16 @@ func (s *stream) Read(b []byte) (int, error) {
 				s.bytesRemainingInFrame = f.Length
 				break parseLoop
 			case *headersFrame:
-				if s.conn.perspective == protocol.PerspectiveServer {
-					continue
-				}
 				if s.parsedTrailer {
 					return 0, errors.New("additional HEADERS frame received after trailers")
 				}
 				s.parsedTrailer = true
+				if s.conn.perspective == protocol.PerspectiveServer {
+					if _, err := io.CopyN(io.Discard, s.Stream, int64(f.Length)); err != nil {
+						return 0, err
+					}
+					continue
+				}
 				return 0, s.parseTrailer(s.Stream, f.Length)
 			default:
 				s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")

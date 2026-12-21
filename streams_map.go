@@ -67,6 +67,9 @@ type streamsMap struct {
 	newFlowController func(protocol.StreamID) flowcontrol.StreamFlowController
 
 	mutex               sync.Mutex
+	// resetMu serializes ResetFor0RTT against resetGuardSender callbacks so
+	// no stale 0-RTT stream callback can interleave with or outlive map reset.
+	resetMu             sync.RWMutex
 	outgoingBidiStreams *outgoingStreamsMap[streamI]
 	outgoingUniStreams  *outgoingStreamsMap[sendStreamI]
 	incomingBidiStreams *incomingStreamsMap[streamI]
@@ -76,19 +79,53 @@ type streamsMap struct {
 	gen                 atomic.Uint64
 }
 
-// resetGuardSender drops stale onStreamCompleted callbacks from streams
-// created before ResetFor0RTT so they cannot race or delete 1-RTT streams.
+// resetGuardSender drops stale streamSender callbacks from streams created
+// before ResetFor0RTT so they cannot race with map teardown, delete 1-RTT
+// streams, or enqueue obsolete 0-RTT frames into the framer.
 type resetGuardSender struct {
 	streamSender
 	sm  *streamsMap
 	gen uint64
 }
 
-func (g resetGuardSender) onStreamCompleted(id protocol.StreamID) {
-	if g.sm.gen.Load() != g.gen {
-		return
+func (g resetGuardSender) onHasConnectionData() {
+	g.sm.resetMu.RLock()
+	if g.sm.gen.Load() == g.gen {
+		g.streamSender.onHasConnectionData()
 	}
-	g.streamSender.onStreamCompleted(id)
+	g.sm.resetMu.RUnlock()
+}
+
+func (g resetGuardSender) onHasStreamData(id protocol.StreamID, str sendStreamI) {
+	g.sm.resetMu.RLock()
+	if g.sm.gen.Load() == g.gen {
+		g.streamSender.onHasStreamData(id, str)
+	}
+	g.sm.resetMu.RUnlock()
+}
+
+func (g resetGuardSender) updateStreamPriority(id protocol.StreamID) {
+	g.sm.resetMu.RLock()
+	if g.sm.gen.Load() == g.gen {
+		g.streamSender.updateStreamPriority(id)
+	}
+	g.sm.resetMu.RUnlock()
+}
+
+func (g resetGuardSender) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
+	g.sm.resetMu.RLock()
+	if g.sm.gen.Load() == g.gen {
+		g.streamSender.onHasStreamControlFrame(id, str)
+	}
+	g.sm.resetMu.RUnlock()
+}
+
+func (g resetGuardSender) onStreamCompleted(id protocol.StreamID) {
+	g.sm.resetMu.RLock()
+	if g.sm.gen.Load() == g.gen {
+		g.streamSender.onStreamCompleted(id)
+	}
+	g.sm.resetMu.RUnlock()
 }
 
 var _ streamManager = &streamsMap{}
@@ -353,12 +390,24 @@ func (m *streamsMap) CloseWithError(err error) {
 // Afterwards, calls to Open{Uni}Stream{Sync} / Accept{Uni}Stream will continue to return the error,
 // until UseResetMaps() has been called.
 func (m *streamsMap) ResetFor0RTT() {
+	m.resetMu.Lock()
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
 	m.reset = true
 	m.gen.Add(1)
-	m.CloseWithError(Err0RTTRejected)
+	oldOutBidi := m.outgoingBidiStreams
+	oldOutUni := m.outgoingUniStreams
+	oldInBidi := m.incomingBidiStreams
+	oldInUni := m.incomingUniStreams
 	m.initMaps()
+	m.mutex.Unlock()
+	m.resetMu.Unlock()
+
+	// Close the superseded 0-RTT maps outside resetMu/m.mutex so we never nest
+	// stream locks under resetMu (inverting stream.mutex -> resetMu.RLock).
+	oldOutBidi.CloseWithError(Err0RTTRejected)
+	oldOutUni.CloseWithError(Err0RTTRejected)
+	oldInBidi.CloseWithError(Err0RTTRejected)
+	oldInUni.CloseWithError(Err0RTTRejected)
 }
 
 func (m *streamsMap) UseResetMaps() {

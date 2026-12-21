@@ -211,9 +211,11 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 		go func(str quic.ReceiveStream) {
 			streamType, err := quicvarint.Read(quicvarint.NewReader(str))
 			if err != nil {
-				id := c.Connection.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
-				if hijack != nil && hijack(StreamType(streamType), id, str, err) {
-					return
+				if hijack != nil {
+					id, _ := c.Connection.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
+					if hijack(StreamType(streamType), id, str, err) {
+						return
+					}
 				}
 				if c.logger != nil {
 					c.logger.Debug("reading stream type on stream failed", "stream ID", str.StreamID(), "error", err)

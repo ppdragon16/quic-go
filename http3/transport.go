@@ -221,7 +221,7 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	}
 
 	if cl.dialErr != nil {
-		t.removeClient(hostname)
+		t.removeClient(hostname, cl)
 		return nil, cl.dialErr
 	}
 	traceGotConn(trace, cl.conn, isReused)
@@ -240,7 +240,7 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		// 3. and the error is a timeout error.
 		select {
 		case <-cl.conn.Context().Done():
-			t.removeClient(hostname)
+			t.removeClient(hostname, cl)
 			if isReused {
 				var nerr net.Error
 				if errors.As(err, &nerr) && nerr.Timeout() {
@@ -384,13 +384,15 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
+func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	if t.clients == nil {
 		return
 	}
-	delete(t.clients, hostname)
+	if t.clients[hostname] == cl {
+		delete(t.clients, hostname)
+	}
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.

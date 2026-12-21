@@ -61,12 +61,13 @@ var (
 
 func newResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
 	return &responseWriter{
-		str:    str,
-		conn:   conn,
-		header: http.Header{},
-		buf:    make([]byte, frameHeaderLen),
-		isHead: isHead,
-		logger: logger,
+		str:        str,
+		conn:       conn,
+		header:     http.Header{},
+		buf:        make([]byte, frameHeaderLen),
+		contentLen: -1,
+		isHead:     isHead,
+		logger:     logger,
 	}
 }
 
@@ -140,7 +141,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	}
 
 	w.numWritten += int64(len(p))
-	if w.contentLen != 0 && w.numWritten > w.contentLen {
+	if w.contentLen >= 0 && w.numWritten > w.contentLen {
 		return 0, http.ErrContentLength
 	}
 

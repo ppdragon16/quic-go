@@ -413,6 +413,8 @@ func (s *receiveStream) releaseBufferedFrames() {
 func (s *receiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.closeForShutdownErr = err
+	s.queuedStopSending = false
+	s.queuedMaxStreamData = false
 	s.releaseBufferedFrames()
 	s.mutex.Unlock()
 	s.signalRead()

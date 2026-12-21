@@ -25,10 +25,17 @@ func (r *RingBuffer[T]) GrowTo(newCap int) {
 		return
 	}
 	oldRing := r.ring
+	n := r.Len()
 	r.ring = make([]T, newCap)
-	headLen := copy(r.ring, oldRing[r.headPos:])
-	copy(r.ring[headLen:], oldRing[:r.headPos])
-	r.headPos, r.tailPos, r.full = 0, len(oldRing), false
+	if n > 0 {
+		if r.tailPos > r.headPos {
+			copy(r.ring, oldRing[r.headPos:r.tailPos])
+		} else {
+			headLen := copy(r.ring, oldRing[r.headPos:])
+			copy(r.ring[headLen:], oldRing[:r.tailPos])
+		}
+	}
+	r.headPos, r.tailPos, r.full = 0, n, false
 }
 
 // Len returns the number of elements in the ring buffer.

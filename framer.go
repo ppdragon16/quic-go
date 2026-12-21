@@ -315,7 +315,7 @@ func (f *framer) AddActiveStream(id protocol.StreamID, str sendStreamI) {
 	defer f.mutex.Unlock()
 
 	urgency, incremental, generation := str.priority()
-	if activeStr, ok := f.activeStreams[id]; ok && activeStr.generation == generation {
+	if activeStr, ok := f.activeStreams[id]; ok && activeStr.sendStreamI == str && activeStr.generation == generation {
 		return
 	}
 	f.enqueueStream(id, urgency, incremental, generation, str)
