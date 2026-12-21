@@ -338,17 +338,22 @@ type sendmsgOp struct {
 }
 
 func (o *sendmsgOp) run(fd uintptr) bool {
-	o.n, o.err = sendmsgRaw(int(fd), o.p, o.oob, o.sa)
-	if o.err == syscall.EAGAIN || o.err == syscall.EWOULDBLOCK {
-		return false
-	}
-	if o.err != nil {
-		var serr *os.SyscallError
-		if !errors.As(o.err, &serr) {
-			o.err = &os.SyscallError{Syscall: "sendmsg", Err: o.err}
+	for {
+		o.n, o.err = sendmsgRaw(int(fd), o.p, o.oob, o.sa)
+		if o.err == syscall.EINTR {
+			continue
 		}
+		if o.err == syscall.EAGAIN || o.err == syscall.EWOULDBLOCK {
+			return false
+		}
+		if o.err != nil {
+			var serr *os.SyscallError
+			if !errors.As(o.err, &serr) {
+				o.err = &os.SyscallError{Syscall: "sendmsg", Err: o.err}
+			}
+		}
+		return true
 	}
-	return true
 }
 
 var sendmsgOpPool = sync.Pool{

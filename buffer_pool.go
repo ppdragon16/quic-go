@@ -475,7 +475,14 @@ func computePacketBufferBudgetForLimit(lim int64) int {
 	if lim <= 0 || lim == math.MaxInt64 {
 		return maxPacketBufferByteBudget
 	}
-	return clampPacketBufferBudget(int(lim / packetBufferBudgetDivisor))
+	budget := lim / packetBufferBudgetDivisor
+	if budget >= int64(maxPacketBufferByteBudget) {
+		return maxPacketBufferByteBudget
+	}
+	if budget <= int64(minPacketBufferByteBudget) {
+		return minPacketBufferByteBudget
+	}
+	return int(budget)
 }
 
 // ringCapacity returns the ring capacity for a buffer of bufSize bytes given

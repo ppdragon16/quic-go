@@ -195,14 +195,17 @@ func (c *sconn) WriteBatch(entries []queueEntry) error {
 		sent, err := c.batchWriter.writePacketsRaw(entries[i:], rem, c.packetInfoOOB, &c.sendBatchOp)
 		i += sent
 		if err == nil {
-			return nil
+			if i >= len(entries) || sent == 0 {
+				return nil
+			}
+			continue
 		}
 		if isSendMsgSizeErr(err) {
 			// Skip oversized datagram (e.g. Path MTU probe) and continue with remaining entries.
 			i++
 			continue
 		}
-		if entries[i].gsoSize > 0 && isGSOError(err) {
+		if i < len(entries) && entries[i].gsoSize > 0 && isGSOError(err) {
 			c.gotGSOError.Store(true)
 			if c.logger.Debug() {
 				c.logger.Debugf("GSO failed when sending to %s", rem.addr)

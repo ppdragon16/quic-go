@@ -60,8 +60,13 @@ type linuxOOBRead struct {
 }
 
 func (r *linuxOOBRead) recv(fd uintptr) bool {
-	r.recvN, r.recvErr = recvmmsg(int(fd), r.hs[:], 0)
-	return r.recvErr != syscall.EAGAIN && r.recvErr != syscall.EWOULDBLOCK
+	for {
+		r.recvN, r.recvErr = recvmmsg(int(fd), r.hs[:], 0)
+		if r.recvErr == syscall.EINTR {
+			continue
+		}
+		return r.recvErr != syscall.EAGAIN && r.recvErr != syscall.EWOULDBLOCK
+	}
 }
 
 // newOOBReadState picks the batched reader. A conn that brings its own
