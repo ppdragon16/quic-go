@@ -148,6 +148,7 @@ func TestParseTrailersValidatesFields(t *testing.T) {
 		{Name: "connection", Value: "close"},
 		{Name: "transfer-encoding", Value: "chunked"},
 		{Name: "te", Value: "gzip"},
+		{Name: "te", Value: "trailers"},
 	}
 	for _, hf := range invalidCases {
 		_, err := parseTrailers([]qpack.HeaderField{hf})
@@ -155,10 +156,29 @@ func TestParseTrailersValidatesFields(t *testing.T) {
 	}
 	hdr, err := parseTrailers([]qpack.HeaderField{
 		{Name: "x-checksum", Value: "abc123"},
-		{Name: "te", Value: "trailers"},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "abc123", hdr.Get("X-Checksum"))
+}
+
+func TestParseSettingsFrameTruncatedInternalPayloadReturnsUnexpectedEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		// SETTINGS frame (0x04), len=1, setting ID 0x08 with missing value.
+		{name: "missing_value", raw: []byte{0x04, 0x01, 0x08}},
+		// SETTINGS frame (0x04), len=1, truncated 2-byte varint setting ID.
+		{name: "truncated_varint_id", raw: []byte{0x04, 0x01, 0x41}},
+		// SETTINGS frame (0x04), len=2, setting ID 0x08 + truncated 2-byte varint value.
+		{name: "truncated_varint_val", raw: []byte{0x04, 0x02, 0x08, 0x41}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := frameParser{r: bytes.NewReader(tc.raw)}
+			_, err := fp.ParseNext()
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		})
+	}
 }
 
 func TestReadResponseResetsTrailerAndUncompressedAfter1xx(t *testing.T) {

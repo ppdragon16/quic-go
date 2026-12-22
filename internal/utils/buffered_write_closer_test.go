@@ -2,11 +2,33 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+type trackingWriteCloser struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (c *trackingWriteCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestBufferedWriteCloserFlushBeforeClosing(t *testing.T) {
+	wc := &trackingWriteCloser{}
+	bwc := NewBufferedWriteCloser(bufio.NewWriterSize(wc, 64), wc)
+	_, err := bwc.Write([]byte("hello"))
+	require.NoError(t, err)
+	require.Empty(t, wc.Bytes(), "data should stay buffered before Close")
+	require.NoError(t, bwc.Close())
+	require.Equal(t, "hello", wc.String())
+	require.True(t, wc.closed)
+}
 
 type failingWriteCloser struct {
 	writeErr error

@@ -150,11 +150,17 @@ func parseSettingsFrame(r io.Reader, l uint64) (*settingsFrame, error) {
 	var readDatagram, readExtendedConnect bool
 	for b.Len() > 0 {
 		id, err := quicvarint.Read(b)
-		if err != nil { // should not happen. We allocated the whole frame already.
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 		val, err := quicvarint.Read(b)
-		if err != nil { // should not happen. We allocated the whole frame already.
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 

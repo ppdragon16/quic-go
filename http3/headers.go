@@ -244,8 +244,10 @@ func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Head
 				return nil, fmt.Errorf("invalid header field name: %q", field.Name)
 			}
 		}
-		if field.Name == "te" && field.Value != "trailers" {
-			return nil, fmt.Errorf("invalid TE header field value: %q", field.Value)
+		// RFC 9114 §4.2: the TE: trailers exception applies only to HTTP/3
+		// request headers; TE is forbidden in trailers (see also RFC 9110 §6.5.1).
+		if field.Name == "te" {
+			return nil, fmt.Errorf("invalid header field name: %q", field.Name)
 		}
 		h.Add(field.Name, field.Value)
 	}
