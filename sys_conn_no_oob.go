@@ -22,6 +22,6 @@ func (i *packetInfo) OOB() []byte { return nil }
 
 type sendmsgOp struct{}
 
-func preMarshalSockaddr(_ *net.UDPAddr) (saBuf [28]byte, salen int, isIPv4 bool) {
+func preMarshalSockaddr(_ *net.UDPAddr, _ bool) (saBuf [28]byte, salen int, isIPv4 bool) {
 	return saBuf, 0, false
 }

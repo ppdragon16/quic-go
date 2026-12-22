@@ -104,6 +104,12 @@ func TestReceivedPacketHistoryMaxNumAckRanges(t *testing.T) {
 	// check that the oldest ACK range was deleted
 	require.Len(t, hist.ranges, protocol.MaxNumAckRanges)
 	require.Equal(t, interval{Start: 2, End: 2}, hist.ranges[0])
+	// Evicted packet numbers must remain rejected as duplicates to preserve
+	// replay protection (RFC 9000 §12.3).
+	require.True(t, hist.IsPotentiallyDuplicate(0))
+	require.False(t, hist.ReceivedPacket(0))
+	require.Len(t, hist.ranges, protocol.MaxNumAckRanges)
+	require.Equal(t, interval{Start: 2, End: 2}, hist.ranges[0])
 }
 
 func TestReceivedPacketHistoryDeleteBelow(t *testing.T) {

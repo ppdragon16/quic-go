@@ -36,8 +36,12 @@ func (h *receivedPacketHistory) ReceivedPacket(p protocol.PacketNumber) bool /* 
 	isNew := h.addToRanges(p)
 	// Delete old ranges, if we're tracking too many of them.
 	// This is a DoS defense against a peer that sends us too many gaps.
+	// Advance deletedBelow so evicted packet numbers cannot be replayed
+	// (RFC 9000 §12.3).
 	if len(h.ranges) > protocol.MaxNumAckRanges {
-		h.ranges = slices.Delete(h.ranges, 0, len(h.ranges)-protocol.MaxNumAckRanges)
+		evicted := len(h.ranges) - protocol.MaxNumAckRanges
+		h.deletedBelow = max(h.deletedBelow, h.ranges[evicted-1].End+1)
+		h.ranges = slices.Delete(h.ranges, 0, evicted)
 	}
 	return isNew
 }

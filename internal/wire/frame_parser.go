@@ -113,7 +113,7 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 	var frame Frame
 	var err error
 	var l int
-	if typ&0xf8 == 0x8 {
+	if typ >= 0x8 && typ <= 0xf {
 		frame, l, err = parseStreamFrame(b, typ, v)
 	} else {
 		switch typ {

@@ -59,6 +59,9 @@ type longHeaderPacket struct {
 	ack          *wire.AckFrame
 	frames       []ackhandler.Frame
 	streamFrames []ackhandler.StreamFrame // only used for 0-RTT packets
+	// precomputed at pack time: a pooled DATAGRAM frame in a 0-RTT packet
+	// does not survive in frames when frameContentTracing is disabled.
+	ackEliciting bool
 
 	length protocol.ByteCount
 }
@@ -110,7 +113,7 @@ func (p *longHeaderPacket) EncryptionLevel() protocol.EncryptionLevel {
 }
 
 func (p *longHeaderPacket) IsAckEliciting() bool {
-	return len(p.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.frames)
+	return p.ackEliciting || len(p.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.frames)
 }
 
 type packetNumberManager interface {
@@ -1047,6 +1050,7 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *packetBuffer, header *wire
 		ack:          pl.ack,
 		frames:       pl.frames,
 		streamFrames: pl.streamFrames,
+		ackEliciting: pl.ackEliciting,
 		length:       protocol.ByteCount(len(raw)),
 	}, nil
 }

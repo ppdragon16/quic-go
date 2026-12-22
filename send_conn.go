@@ -37,6 +37,7 @@ type resolvedRemote struct {
 
 type rawSockaddrWriter interface {
 	writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []byte, gsoSize uint16, ecn protocol.ECN, op *sendmsgOp) (int, error)
+	isIPv6Socket() bool
 }
 
 type rawBatchWriter interface {
@@ -306,7 +307,8 @@ func (c *sconn) SetRemoteAddr(addr net.Addr) {
 	}
 	if udpAddr, ok := owned.(*net.UDPAddr); ok && udpAddr != nil {
 		rem.udpAddr = udpAddr
-		rem.saBuf, rem.salen, rem.isIPv4 = preMarshalSockaddr(udpAddr)
+		isIPv6Sock := c.rawWriter != nil && c.rawWriter.isIPv6Socket()
+		rem.saBuf, rem.salen, rem.isIPv4 = preMarshalSockaddr(udpAddr, isIPv6Sock)
 	}
 	c.remote.Store(rem)
 }

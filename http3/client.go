@@ -302,6 +302,8 @@ func (c *ClientConn) doRequest(req *http.Request, str *requestStream) (*http.Res
 	trace := httptrace.ContextClientTrace(req.Context())
 	if err := str.SendRequestHeader(req); err != nil {
 		traceWroteRequest(trace, err)
+		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		return nil, err
 	}
 	if req.Body == nil {
@@ -345,6 +347,8 @@ func (c *ClientConn) doRequest(req *http.Request, str *requestStream) (*http.Res
 		if is1xxNonTerminal {
 			num1xx++
 			if num1xx > max1xxResponses {
+				str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 				return nil, errors.New("http: too many 1xx informational responses")
 			}
 			traceGot1xxResponse(trace, resCode, textproto.MIMEHeader(res.Header))

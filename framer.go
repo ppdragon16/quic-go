@@ -156,11 +156,16 @@ func (f *framer) Append(
 			bucket := &f.streamQueue[urgency]
 			numActiveStreams := bucket.Len()
 
+			var skippedBuf [8]streamQueueEntry
+			skipped := skippedBuf[:0]
 			for range numActiveStreams {
 				if protocol.MinStreamFrameSize > maxLen {
 					break
 				}
-				sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
+				sf, blocked, skippedEntry, hasSkipped := f.getNextStreamFrame(maxLen, int8(urgency), v)
+				if hasSkipped {
+					skipped = append(skipped, skippedEntry)
+				}
 				if sf.Frame != nil {
 					if cap(streamFrames) == 0 {
 						streamFrames = ackhandler.GetStreamFrames()
@@ -186,6 +191,9 @@ func (f *framer) Append(
 					maxLen -= l
 					controlFrameLen += l
 				}
+			}
+			for _, e := range skipped {
+				bucket.NonIncremental.Push(e.id, e.generation)
 			}
 			if bucket.Len() == 0 {
 				newMask &^= 1 << uint(urgency)
@@ -373,10 +381,11 @@ func (f *framer) getNextStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
 	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
+) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, streamQueueEntry, bool) {
 	bucket := &f.streamQueue[urgency]
 	if bucket.NonIncremental.Empty() || (!bucket.LastSendWasIncremental && !bucket.Incremental.Empty()) {
-		return f.getNextIncrementalStreamFrame(maxLen, urgency, v)
+		sf, blocked := f.getNextIncrementalStreamFrame(maxLen, urgency, v)
+		return sf, blocked, streamQueueEntry{}, false
 	}
 	return f.getNextNonIncrementalStreamFrame(maxLen, urgency, v)
 }
@@ -409,23 +418,31 @@ func (f *framer) getNextNonIncrementalStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
 	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
+) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, streamQueueEntry, bool) {
 	bucket := &f.streamQueue[urgency]
 	if bucket.NonIncremental.Empty() {
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, streamQueueEntry{}, false
 	}
 	id, queuedGeneration := bucket.NonIncremental.Peek()
 	str, ok := f.activeStreams[id]
 	if !ok || str.generation != queuedGeneration {
 		bucket.NonIncremental.Pop()
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, streamQueueEntry{}, false
 	}
 	frame, blocked, hasMoreData := f.popStreamFrame(id, str, maxLen, v)
+	var skippedEntry streamQueueEntry
+	var hasSkipped bool
 	if !hasMoreData { // no more data to send. Stream is not active
 		bucket.NonIncremental.Pop()
+	} else if frame.Frame == nil {
+		// Stream is blocked on stream-level flow control; temporarily pop it so
+		// higher-ID non-incremental streams in this bucket are not starved.
+		bucket.NonIncremental.Pop()
+		skippedEntry = streamQueueEntry{id: id, generation: queuedGeneration}
+		hasSkipped = true
 	}
 	bucket.LastSendWasIncremental = false
-	return frame, blocked
+	return frame, blocked, skippedEntry, hasSkipped
 }
 
 func (f *framer) popStreamFrame(

@@ -90,7 +90,7 @@ func (c *oobConn) writePacketsRaw(entries []queueEntry, rem *resolvedRemote, pac
 
 	var sa []byte
 	if rem.salen == 0 {
-		salen, err := marshalSockaddr(op.saBuf[:], rem.udpAddr, rem.isIPv4)
+		salen, err := marshalSockaddrForSocket(op.saBuf[:], rem.udpAddr, rem.isIPv4, c.isIPv6Sock)
 		if err != nil {
 			return 0, err
 		}

@@ -387,6 +387,9 @@ func (s *Server) serveListener(ln QUICEarlyListener) error {
 		conn, err := ln.Accept(s.graceCtx)
 		// server closed
 		if errors.Is(err, quic.ErrServerClosed) || s.graceCtx.Err() != nil {
+			if conn != nil {
+				_ = conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			}
 			return http.ErrServerClosed
 		}
 		if err != nil {

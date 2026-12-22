@@ -102,6 +102,7 @@ type oobConn struct {
 	read      oobReadState
 
 	isSendThrough bool
+	isIPv6Sock    bool
 	cap           connCapabilities
 }
 
@@ -120,7 +121,11 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	// Try enabling receiving of ECN and packet info for both IP versions.
 	// We expect at least one of those syscalls to succeed.
 	var errECNIPv4, errECNIPv6, errPIIPv4, errPIIPv6 error
+	var isIPv6Sock bool
 	if err := rawConn.Control(func(fd uintptr) {
+		if sa, err := unix.Getsockname(int(fd)); err == nil {
+			_, isIPv6Sock = sa.(*unix.SockaddrInet6)
+		}
 		errECNIPv4 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
 		errECNIPv6 = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVTCLASS, 1)
 
@@ -160,6 +165,7 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 		rawConn:              rawConn,
 		read:                 newOOBReadState(c),
 		isSendThrough:        isSendThrough,
+		isIPv6Sock:           isIPv6Sock,
 		cap: connCapabilities{
 			DF:  supportsDF,
 			GSO: isGSOEnabled(rawConn),
@@ -364,13 +370,17 @@ var sendmsgOpPool = sync.Pool{
 	},
 }
 
-func preMarshalSockaddr(udpAddr *net.UDPAddr) (saBuf [28]byte, salen int, isIPv4 bool) {
+func preMarshalSockaddr(udpAddr *net.UDPAddr, isIPv6Sock bool) (saBuf [28]byte, salen int, isIPv4 bool) {
 	isIPv4 = udpAddr.IP.To4() != nil
-	n, err := marshalSockaddr(saBuf[:], udpAddr, isIPv4)
+	n, err := marshalSockaddrForSocket(saBuf[:], udpAddr, isIPv4, isIPv6Sock)
 	if err == nil {
 		salen = n
 	}
 	return saBuf, salen, isIPv4
+}
+
+func (c *oobConn) isIPv6Socket() bool {
+	return c.isIPv6Sock
 }
 
 // writePacketRaw is the fast TX path used by sconn when the peer sockaddr has
@@ -409,7 +419,7 @@ func (c *oobConn) writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []
 
 	if rem.salen == 0 {
 		var err error
-		if op.salen, err = marshalSockaddr(op.saBuf[:], rem.udpAddr, rem.isIPv4); err != nil {
+		if op.salen, err = marshalSockaddrForSocket(op.saBuf[:], rem.udpAddr, rem.isIPv4, c.isIPv6Sock); err != nil {
 			return 0, err
 		}
 		op.sa = op.saBuf[:op.salen]
@@ -488,7 +498,7 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	op.p = b
 	op.oob = oob
 	var err error
-	if op.salen, err = marshalSockaddr(op.saBuf[:], udpAddr, isIPv4); err != nil {
+	if op.salen, err = marshalSockaddrForSocket(op.saBuf[:], udpAddr, isIPv4, c.isIPv6Sock); err != nil {
 		op.p = nil
 		op.oob = nil
 		sendmsgOpPool.Put(op)
@@ -528,11 +538,34 @@ func putSockaddrHeader(buf []byte, saLen, family uint8) {
 // marshalSockaddr marshals addr into buf as a raw sockaddr (sockaddr_in for
 // IPv4, sockaddr_in6 for IPv6) and returns the number of bytes written.
 func marshalSockaddr(buf []byte, addr *net.UDPAddr, isIPv4 bool) (int, error) {
+	return marshalSockaddrForSocket(buf, addr, isIPv4, false)
+}
+
+// marshalSockaddrForSocket marshals addr into buf for a socket whose address
+// family is AF_INET6 (isIPv6Sock == true) or AF_INET (isIPv6Sock == false).
+// On AF_INET6 dual-stack sockets, IPv4 destinations are encoded as 28-byte
+// IPv4-mapped sockaddr_in6 (::ffff:a.b.c.d), which is required by macOS/FreeBSD
+// and supported by Linux.
+func marshalSockaddrForSocket(buf []byte, addr *net.UDPAddr, isIPv4, isIPv6Sock bool) (int, error) {
 	if addr.Port < 0 || addr.Port > 0xFFFF {
 		return 0, errors.New("quic: invalid UDP port")
 	}
 	if isIPv4 {
 		ip4 := addr.IP.To4()
+		if ip4 == nil {
+			return 0, errors.New("quic: invalid IPv4 address")
+		}
+		if isIPv6Sock {
+			// sockaddr_in6 with IPv4-mapped address ::ffff:a.b.c.d.
+			putSockaddrHeader(buf[0:2], 28, syscall.AF_INET6)
+			binary.BigEndian.PutUint16(buf[2:4], uint16(addr.Port))
+			clear(buf[4:18]) // flowinfo (4B) + 10 zero bytes of ::ffff:0:0/96
+			buf[18] = 0xff
+			buf[19] = 0xff
+			copy(buf[20:24], ip4)
+			clear(buf[24:28]) // scope_id
+			return 28, nil
+		}
 		// sockaddr_in: family + port + addr + 8 bytes of zero padding.
 		putSockaddrHeader(buf[0:2], 16, syscall.AF_INET)
 		binary.BigEndian.PutUint16(buf[2:4], uint16(addr.Port))

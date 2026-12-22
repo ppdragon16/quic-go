@@ -501,3 +501,22 @@ func BenchmarkParseOtherFrames(b *testing.B) {
 		}
 	}
 }
+
+func TestFrameParsingRejectsMultibyteStreamLikeTypes(t *testing.T) {
+	parser := NewFrameParser(true)
+	// Multi-byte frame types whose low byte falls in 0x08..0x0f must NOT be
+	// parsed as STREAM frames (RFC 9000 §12.4).
+	cases := [][]byte{
+		{0x41, 0x08, 0x00, 0x01, 0xaa},             // 0x108
+		{0x42, 0x0a, 0x00, 0x01, 0xaa},             // 0x20a
+		{0x80, 0x00, 0x40, 0x0f, 0x00, 0x01, 0xaa}, // 0x400f
+	}
+	for _, b := range cases {
+		_, f, err := parser.ParseNext(b, protocol.Encryption1RTT, protocol.Version1)
+		require.Nil(t, f)
+		require.Error(t, err)
+		var te *qerr.TransportError
+		require.ErrorAs(t, err, &te)
+		require.Equal(t, qerr.FrameEncodingError, te.ErrorCode)
+	}
+}
