@@ -14,8 +14,8 @@ import (
 	"github.com/daeuniverse/quic-go"
 	mockquic "github.com/daeuniverse/quic-go/internal/mocks/quic"
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	tls "github.com/refraction-networking/utls"
 	"github.com/quic-go/qpack"
+	tls "github.com/refraction-networking/utls"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -238,4 +238,48 @@ func TestTransportCloseIdleConnectionsPreservesOpenResponseBody(t *testing.T) {
 	require.NoError(t, rsp.Body.Close())
 	tr.CloseIdleConnections()
 	require.True(t, closed.Load(), "CloseIdleConnections should close connection once Response.Body is closed")
+}
+
+type round13ErrorSetter struct {
+	recvErr atomic.Pointer[error]
+}
+
+func (s *round13ErrorSetter) SetSendError(error) {}
+func (s *round13ErrorSetter) SetReceiveError(err error) {
+	s.recvErr.Store(&err)
+}
+
+func TestStateTrackingStreamReadByteNonByteReaderDefersEOF(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	qstr := mockquic.NewMockStream(mockCtrl)
+	qstr.EXPECT().StreamID().Return(protocol.StreamID(0)).AnyTimes()
+	qstr.EXPECT().Context().Return(context.Background()).AnyTimes()
+
+	calls := 0
+	qstr.EXPECT().Read(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+		calls++
+		switch calls {
+		case 1:
+			return 0, nil // allowed by io.Reader contract
+		case 2:
+			p[0] = 0x7f
+			return 1, io.EOF
+		default:
+			return 0, io.EOF
+		}
+	}).Times(3)
+
+	setter := &round13ErrorSetter{}
+	sts := newStateTrackingStream(qstr, nil, setter)
+
+	b, err := sts.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(0x7f), b)
+	require.Nil(t, setter.recvErr.Load(), "closeReceive called before caller observed EOF")
+
+	_, err = sts.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	gotErr := setter.recvErr.Load()
+	require.NotNil(t, gotErr)
+	require.ErrorIs(t, *gotErr, io.EOF)
 }

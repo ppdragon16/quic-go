@@ -129,18 +129,28 @@ func (s *receiveStream) ReadByte() (byte, error) {
 	var b byte
 	var err error
 	var queuedStreamWindowUpdate, queuedConnWindowUpdate, completed bool
-	if !s.cancelledRemotely && !s.cancelledLocally && s.closeForShutdownErr == nil &&
+	if s.deadline.IsZero() && !s.cancelledRemotely && !s.cancelledLocally && s.closeForShutdownErr == nil &&
 		s.currentFrame != nil && s.readPosInFrame < len(s.currentFrame) &&
 		(s.readPosInFrame+1 < len(s.currentFrame) || !s.currentFrameIsLast) {
 		b = s.currentFrame[s.readPosInFrame]
 		s.readPosInFrame++
 		queuedStreamWindowUpdate, queuedConnWindowUpdate = s.flowController.AddBytesRead(1)
+		if queuedStreamWindowUpdate {
+			s.queuedMaxStreamData = true
+		}
 	} else {
 		var buf [1]byte
 		var n int
 		queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err = s.readImpl(buf[:])
 		if n > 0 {
 			b = buf[0]
+			// Per io.ByteReader contract, if ReadByte returns an error no byte
+			// was consumed (callers like quicvarint.Read discard b on err != nil).
+			// Defer io.EOF and stream completion until the next Read/ReadByte.
+			if err == io.EOF {
+				err = nil
+				s.errorRead = false
+			}
 		}
 		completed = s.isNewlyCompleted()
 	}
