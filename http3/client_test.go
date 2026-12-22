@@ -626,6 +626,7 @@ var _ = Describe("Client", func() {
 				conn.EXPECT().HandshakeComplete().Return(handshakeChan),
 				conn.EXPECT().OpenStreamSync(context.Background()).Return(str, nil),
 				conn.EXPECT().ConnectionState().Return(quic.ConnectionState{}),
+				conn.EXPECT().CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKDecompressionFailed), gomock.Any()),
 			)
 			str.EXPECT().Write(gomock.Any()).AnyTimes().DoAndReturn(func(p []byte) (int, error) { return len(p), nil })
 			str.EXPECT().Close()

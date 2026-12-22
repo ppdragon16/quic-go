@@ -531,16 +531,23 @@ func (t *Transport) Close() error {
 func (t *Transport) closeServer() {
 	t.mutex.Lock()
 	t.server = nil
-	if t.isSingleUse {
+	if t.isSingleUse && t.closeErr == nil {
+		if t.handlerMap != nil {
+			t.handlerMap.Close(ErrServerClosed)
+		}
+		if t.Tracer != nil && t.Tracer.Close != nil {
+			t.Tracer.Close()
+		}
 		t.closeErr = ErrServerClosed
 	}
 	t.mutex.Unlock()
 	if t.createdConn {
 		t.Conn.Close()
-	}
-	if t.isSingleUse {
+	} else if t.isSingleUse {
 		t.conn.SetReadDeadline(time.Now())
 		defer func() { t.conn.SetReadDeadline(time.Time{}) }()
+	}
+	if t.isSingleUse {
 		<-t.listening // wait until listening returns
 	}
 }

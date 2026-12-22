@@ -161,7 +161,15 @@ func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http
 		}
 		return nil, err
 	}
-	return parseTrailersIncremental(c.decoder.Decode(b), int(maxHeaderBytes))
+	hdrs, err := parseTrailersIncremental(c.decoder.Decode(b), int(maxHeaderBytes))
+	if err != nil {
+		var qpackErr *qpackError
+		if errors.As(err, &qpackErr) {
+			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKDecompressionFailed), err.Error())
+		}
+		return nil, err
+	}
+	return hdrs, nil
 }
 
 func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagrammer, error) {

@@ -441,7 +441,9 @@ func (f *framer) getNextNonIncrementalStreamFrame(
 		skippedEntry = streamQueueEntry{id: id, generation: queuedGeneration}
 		hasSkipped = true
 	}
-	bucket.LastSendWasIncremental = false
+	if !hasSkipped {
+		bucket.LastSendWasIncremental = false
+	}
 	return frame, blocked, skippedEntry, hasSkipped
 }
 

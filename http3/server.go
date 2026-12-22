@@ -782,10 +782,19 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 
 	// only write response when there is no panic
 	if !panicked {
-		// response not written to the client yet, set Content-Length
+		// response not written to the client yet, set Content-Length when allowed by RFC 9110 §8.6
 		if !r.headerWritten {
-			if _, haveCL := r.header["Content-Length"]; !haveCL {
-				r.header.Set("Content-Length", strconv.FormatInt(r.numWritten, 10))
+			status := r.status
+			if !r.headerComplete {
+				status = http.StatusOK
+			}
+			allowSynthesizedCL := bodyAllowedForStatus(status) &&
+				!(r.isHead && r.numWritten == 0) &&
+				!(req.Method == http.MethodConnect && status >= 200 && status < 300)
+			if allowSynthesizedCL {
+				if _, haveCL := r.header["Content-Length"]; !haveCL {
+					r.header.Set("Content-Length", strconv.FormatInt(r.numWritten, 10))
+				}
 			}
 		}
 		r.Flush()

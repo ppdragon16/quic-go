@@ -269,6 +269,16 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 	}
 
 	cl, ok := t.clients[hostname]
+	if ok {
+		select {
+		case <-cl.dialing:
+			if cl.dialErr != nil {
+				delete(t.clients, hostname)
+				ok = false
+			}
+		default:
+		}
+	}
 	if !ok {
 		if onlyCached {
 			return nil, false, ErrNoCachedConn
@@ -284,6 +294,7 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 			conn, rt, err := t.dial(ctx, hostname)
 			if err != nil {
 				cl.dialErr = err
+				t.removeClient(hostname, cl)
 				return
 			}
 			cl.conn = conn

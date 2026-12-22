@@ -13,21 +13,24 @@ import (
 // make it possible to mock connection ID for initial generation in the tests
 var generateConnectionIDForInitial = protocol.GenerateConnectionIDForInitial
 
+func listenUDPForTarget(udpAddr *net.UDPAddr) (*net.UDPConn, error) {
+	if udpAddr.IP.To4() != nil {
+		return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	}
+	return net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})
+}
+
 // DialAddr establishes a new QUIC connection to a server.
 // It resolves the address, and then creates a new UDP connection to dial the QUIC server.
 // When the QUIC connection is closed, this UDP connection is closed.
 // See Dial for more details.
 func DialAddr(ctx context.Context, addr string, tlsConf *utls.Config, conf *Config) (Connection, error) {
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	udpConn, err := listenUDPForTarget(udpAddr)
 	if err != nil {
-		// The owned socket was opened before resolution; release it so a
-		// retry loop cannot leak UDP descriptors (mirrors upstream PR #5259
-		// cleanup scope).
-		_ = udpConn.Close()
 		return nil, err
 	}
 	tr, err := setupTransport(udpConn, tlsConf, true)
@@ -50,13 +53,12 @@ func DialAddr(ctx context.Context, addr string, tlsConf *utls.Config, conf *Conf
 // DialAddrEarly establishes a new 0-RTT QUIC connection to a server.
 // See DialAddr for more details.
 func DialAddrEarly(ctx context.Context, addr string, tlsConf *utls.Config, conf *Config) (EarlyConnection, error) {
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	udpConn, err := listenUDPForTarget(udpAddr)
 	if err != nil {
-		_ = udpConn.Close()
 		return nil, err
 	}
 	tr, err := setupTransport(udpConn, tlsConf, true)

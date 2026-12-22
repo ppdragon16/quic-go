@@ -1023,7 +1023,11 @@ func (s *connection) handlePacketCore(rp receivedPacket, deferRelease bool) (boo
 	// Set remote address to the address of the last received valid packet
 	if s.perspective == protocol.PerspectiveServer && processed {
 		// Connection migration
-		s.conn.SetRemoteAddr(rp.remoteAddr)
+		if updater, ok := s.conn.(interface{ setRemotePath(net.Addr, packetInfo) }); ok {
+			updater.setRemotePath(rp.remoteAddr, rp.info)
+		} else {
+			s.conn.SetRemoteAddr(rp.remoteAddr)
+		}
 	}
 
 	if !dispatched && p.buffer != nil {

@@ -278,6 +278,7 @@ func (s *receiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
+	s.queuedMaxStreamData = false
 	s.releaseBufferedFrames()
 	if s.errorRead || s.cancelledRemotely {
 		return false
@@ -377,10 +378,14 @@ func (s *receiveStream) getControlFrame(now time.Time) (_ ackhandler.Frame, ok, 
 	}
 
 	s.queuedMaxStreamData = false
+	offset := s.flowController.GetWindowUpdate(now)
+	if offset == 0 {
+		return ackhandler.Frame{}, false, false
+	}
 	return ackhandler.Frame{
 		Frame: &wire.MaxStreamDataFrame{
 			StreamID:          s.streamID,
-			MaximumStreamData: s.flowController.GetWindowUpdate(now),
+			MaximumStreamData: offset,
 		},
 	}, true, false
 }

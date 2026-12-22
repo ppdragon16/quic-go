@@ -20,7 +20,7 @@ var _ = Describe("Pacer", func() {
 		bandwidth = uint64(packetsPerSecond * initialMaxDatagramSize) // 50 full-size packets per second
 		// The pacer will multiply the bandwidth with 1.25 to achieve a slightly higher pacing speed.
 		// For the tests, cancel out this factor, so we can do the math using the exact bandwidth.
-		p = newPacer(func() Bandwidth { return Bandwidth(bandwidth) * BytesPerSecond * 4 / 5 })
+		p = newPacer(func() Bandwidth { return Bandwidth(bandwidth) * BytesPerSecond * 4 / 5 }, initialMaxDatagramSize)
 	})
 
 	It("allows a burst at the beginning", func() {
@@ -142,7 +142,7 @@ var _ = Describe("Pacer", func() {
 	})
 
 	It("protects against overflows", func() {
-		p = newPacer(func() Bandwidth { return infBandwidth })
+		p = newPacer(func() Bandwidth { return infBandwidth }, initialMaxDatagramSize)
 		t := time.Now()
 		p.SentPacket(t, initialMaxDatagramSize)
 		for i := 0; i < 1e5; i++ {

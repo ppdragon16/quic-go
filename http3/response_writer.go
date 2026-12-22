@@ -303,7 +303,8 @@ func (w *responseWriter) Flush() {
 // declareTrailer adds a trailer to the trailer list, while also validating that the trailer has a
 // valid name.
 func (w *responseWriter) declareTrailer(k string) {
-	if !httpguts.ValidTrailerHeader(k) {
+	name := strings.TrimPrefix(k, http.TrailerPrefix)
+	if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidTrailerHeader(name) {
 		// Forbidden by RFC 9110, section 6.5.1.
 		if w.logger != nil {
 			w.logger.Debug("ignoring invalid trailer", slog.String("header", k))
@@ -322,7 +323,7 @@ func (w *responseWriter) declareTrailer(k string) {
 // the request. In that case, this check may save us some allocations.
 func (w *responseWriter) hasNonEmptyTrailers() bool {
 	for trailer := range w.trailers {
-		if _, ok := w.header[trailer]; ok {
+		if vals := w.header[trailer]; len(vals) > 0 {
 			return true
 		}
 	}
@@ -358,6 +359,9 @@ func (w *responseWriter) writeTrailers() error {
 		}
 	}
 
+	if pb.headerBuf.Len() == 0 {
+		return nil
+	}
 	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
 	buf = append(buf, pb.headerBuf.Bytes()...)
 	pb.outBuf = buf

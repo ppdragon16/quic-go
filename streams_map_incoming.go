@@ -57,12 +57,6 @@ func newIncomingStreamsMap[T incomingStream](
 }
 
 func (m *incomingStreamsMap[T]) AcceptStream(ctx context.Context) (T, error) {
-	// drain the newStreamChan, so we don't check the map twice if the stream doesn't exist
-	select {
-	case <-m.newStreamChan:
-	default:
-	}
-
 	m.mutex.Lock()
 
 	var num protocol.StreamNum
@@ -92,6 +86,16 @@ func (m *incomingStreamsMap[T]) AcceptStream(ctx context.Context) (T, error) {
 		if err := m.deleteStream(num); err != nil {
 			m.mutex.Unlock()
 			return *new(T), err
+		}
+	}
+	// If another stream is already queued to be accepted, wake up any concurrent
+	// AcceptStream caller waiting on newStreamChan.
+	if m.closeErr == nil {
+		if _, hasNext := m.streams[m.nextStreamToAccept]; hasNext {
+			select {
+			case m.newStreamChan <- struct{}{}:
+			default:
+			}
 		}
 	}
 	m.mutex.Unlock()
@@ -186,10 +190,14 @@ func (m *incomingStreamsMap[T]) deleteStream(num protocol.StreamNum) error {
 
 func (m *incomingStreamsMap[T]) CloseWithError(err error) {
 	m.mutex.Lock()
+	if m.closeErr != nil {
+		m.mutex.Unlock()
+		return
+	}
 	m.closeErr = err
 	for _, entry := range m.streams {
 		entry.stream.closeForShutdown(err)
 	}
-	m.mutex.Unlock()
 	close(m.newStreamChan)
+	m.mutex.Unlock()
 }

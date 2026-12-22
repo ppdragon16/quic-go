@@ -26,13 +26,23 @@ type sendConn interface {
 // pre-marshaled raw sockaddr so the TX hot path skips marshalSockaddr and
 // IP.To4() on every packet. Instances are immutable once published.
 type resolvedRemote struct {
-	addr    net.Addr
-	udpAddr *net.UDPAddr
-	key     netip.AddrPort
-	hasKey  bool
-	saBuf   [28]byte
-	salen   int
-	isIPv4  bool
+	addr          net.Addr
+	udpAddr       *net.UDPAddr
+	key           netip.AddrPort
+	hasKey        bool
+	saBuf         [28]byte
+	salen         int
+	isIPv4        bool
+	info          packetInfo
+	packetInfoOOB []byte
+	localAddr     net.Addr
+}
+
+func (r *resolvedRemote) oob() []byte {
+	if r != nil {
+		return r.packetInfoOOB
+	}
+	return nil
 }
 
 type rawSockaddrWriter interface {
@@ -55,7 +65,6 @@ type sconn struct {
 
 	logger utils.Logger
 
-	packetInfoOOB []byte
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
 	// Stored from the sendQueue goroutine (Write) and read from the
 	// connection's run loop and application goroutines (capabilities),
@@ -76,44 +85,57 @@ type sconn struct {
 
 var _ sendConn = &sconn{}
 
-func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logger) *sconn {
-	localAddr := c.LocalAddr()
-	if info.addr.IsValid() {
-		if udpAddr, ok := localAddr.(*net.UDPAddr); ok {
-			addrCopy := *udpAddr
-			addrCopy.IP = info.addr.AsSlice()
-			localAddr = &addrCopy
-		}
-	}
-
+func buildPacketInfoOOB(info packetInfo) []byte {
 	oob := info.OOB()
 	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
 	l := len(oob)
-	oob = append(oob, make([]byte, 64)...)[:l]
+	return append(oob, make([]byte, 64)...)[:l]
+}
+
+func resolveLocalAddr(base net.Addr, info packetInfo) net.Addr {
+	if info.addr.IsValid() {
+		if udpAddr, ok := base.(*net.UDPAddr); ok {
+			addrCopy := *udpAddr
+			addrCopy.IP = info.addr.AsSlice()
+			return &addrCopy
+		}
+	}
+	return base
+}
+
+func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logger) *sconn {
 	rw, _ := c.(rawSockaddrWriter)
 	var bw rawBatchWriter
 	if b, ok := c.(rawBatchWriter); ok && b.canWriteBatch() {
 		bw = b
 	}
 	sc := &sconn{
-		rawConn:       c,
-		rawWriter:     rw,
-		batchWriter:   bw,
-		localAddr:     localAddr,
-		packetInfoOOB: oob,
-		logger:        logger,
+		rawConn:     c,
+		rawWriter:   rw,
+		batchWriter: bw,
+		localAddr:   c.LocalAddr(),
+		logger:      logger,
 	}
-	sc.SetRemoteAddr(remote)
+	if remote != nil {
+		sc.setRemotePath(remote, info)
+	} else {
+		sc.remote.Store(&resolvedRemote{
+			info:          info,
+			packetInfoOOB: buildPacketInfoOOB(info),
+			localAddr:     resolveLocalAddr(sc.localAddr, info),
+		})
+	}
 	return sc
 }
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	rem := c.remote.Load()
+	oob := rem.oob()
 	// Route through the lowercase wrapper: it catches the spurious EPERM
 	// sometimes returned by the very first sendmsg call on Linux
 	// (golang/go#63322) and retries once. Calling WritePacket directly
 	// turned that workaround into dead code.
-	err := c.writePacket(p, rem, c.packetInfoOOB, gsoSize, ecn)
+	err := c.writePacket(p, rem, oob, gsoSize, ecn)
 	if err != nil && gsoSize > 0 && isGSOError(err) {
 		// disable GSO for future calls
 		c.gotGSOError.Store(true)
@@ -130,7 +152,7 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 			if l > int(gsoSize) {
 				l = int(gsoSize)
 			}
-			if _, err := c.writeOne(p[:l], rem, c.packetInfoOOB, 0, ecn); err != nil {
+			if _, err := c.writeOne(p[:l], rem, oob, 0, ecn); err != nil {
 				return err
 			}
 			p = p[l:]
@@ -145,8 +167,9 @@ func (c *sconn) canWriteBatch() bool {
 }
 
 func (c *sconn) writeSplitGSO(p []byte, rem *resolvedRemote, gsoSize uint16, ecn protocol.ECN) error {
+	oob := rem.oob()
 	if gsoSize == 0 {
-		_, err := c.writeOne(p, rem, c.packetInfoOOB, 0, ecn)
+		_, err := c.writeOne(p, rem, oob, 0, ecn)
 		return err
 	}
 	for len(p) > 0 {
@@ -154,7 +177,7 @@ func (c *sconn) writeSplitGSO(p []byte, rem *resolvedRemote, gsoSize uint16, ecn
 		if l > int(gsoSize) {
 			l = int(gsoSize)
 		}
-		if _, err := c.writeOne(p[:l], rem, c.packetInfoOOB, 0, ecn); err != nil {
+		if _, err := c.writeOne(p[:l], rem, oob, 0, ecn); err != nil {
 			return err
 		}
 		p = p[l:]
@@ -198,7 +221,7 @@ func (c *sconn) WriteBatch(entries []queueEntry) error {
 			}
 			return nil
 		}
-		sent, err := c.batchWriter.writePacketsRaw(entries[i:], rem, c.packetInfoOOB, &c.sendBatchOp)
+		sent, err := c.batchWriter.writePacketsRaw(entries[i:], rem, rem.oob(), &c.sendBatchOp)
 		i += sent
 		if err == nil {
 			if i >= len(entries) || sent == 0 {
@@ -268,7 +291,12 @@ func (c *sconn) RemoteAddr() net.Addr {
 	// the first packet set the peer) has none.
 	return nil
 }
-func (c *sconn) LocalAddr() net.Addr { return c.localAddr }
+func (c *sconn) LocalAddr() net.Addr {
+	if rem := c.remote.Load(); rem != nil && rem.localAddr != nil {
+		return rem.localAddr
+	}
+	return c.localAddr
+}
 
 // SetRemoteAddr publishes addr as the connection's remote address.
 //
@@ -286,24 +314,47 @@ func (c *sconn) SetRemoteAddr(addr net.Addr) {
 	if addr == nil {
 		return
 	}
+	var info packetInfo
+	if prev := c.remote.Load(); prev != nil && prev.info.addr.IsValid() {
+		info = prev.info
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+			newIsV4 := udpAddr.IP.To4() != nil
+			prevIsV4 := prev.info.addr.Is4() || prev.info.addr.Is4In6()
+			if newIsV4 != prevIsV4 {
+				info = packetInfo{}
+			}
+		}
+	}
+	c.setRemotePath(addr, info)
+}
+
+func (c *sconn) setRemotePath(addr net.Addr, info packetInfo) {
+	if addr == nil {
+		return
+	}
 	prev := c.remote.Load()
-	if prev != nil && prev.udpAddr != nil {
-		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil &&
-			udpAddr.Port == prev.udpAddr.Port &&
-			udpAddr.Zone == prev.udpAddr.Zone &&
-			bytes.Equal(udpAddr.IP, prev.udpAddr.IP) {
+	if prev != nil && prev.info == info {
+		if prev.udpAddr != nil {
+			if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil &&
+				udpAddr.Port == prev.udpAddr.Port &&
+				udpAddr.Zone == prev.udpAddr.Zone &&
+				bytes.Equal(udpAddr.IP, prev.udpAddr.IP) {
+				return
+			}
+		}
+		if key, comparable := addrPortKey(addr); comparable && prev.hasKey && prev.key == key {
 			return
 		}
 	}
 	key, comparable := addrPortKey(addr)
-	if comparable && prev != nil && prev.hasKey && prev.key == key {
-		return
-	}
 	owned := ownedNetAddr(addr)
 	rem := &resolvedRemote{
-		addr:   owned,
-		key:    key,
-		hasKey: comparable,
+		addr:          owned,
+		key:           key,
+		hasKey:        comparable,
+		info:          info,
+		packetInfoOOB: buildPacketInfoOOB(info),
+		localAddr:     resolveLocalAddr(c.localAddr, info),
 	}
 	if udpAddr, ok := owned.(*net.UDPAddr); ok && udpAddr != nil {
 		rem.udpAddr = udpAddr
