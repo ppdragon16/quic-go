@@ -169,6 +169,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 	s.mutex.Lock()
 
 	if s.finalError != nil {
+		s.dataForWriting = nil
 		if s.cancelled {
 			s.cancellationFlagged = true
 		}
@@ -204,7 +205,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		// This allows us to return Write() when all data but x bytes have been sent out.
 		// When the user now calls Close(), this is much more likely to happen before we popped that last STREAM frame,
 		// allowing us to set the FIN bit on that frame (instead of sending an empty STREAM frame with FIN).
-		if s.canBufferStreamFrame() && len(s.dataForWriting) > 0 {
+		if s.finalError == nil && s.canBufferStreamFrame() && len(s.dataForWriting) > 0 {
 			if s.nextFrame == nil {
 				f := wire.GetStreamFrame()
 				f.Offset = s.writeOffset
@@ -238,6 +239,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 				return false, bytesWritten, errDeadline
 			}
 			if s.dataForWriting == nil || s.finalError != nil {
+				s.dataForWriting = nil
 				break
 			}
 			if !deadline.IsZero() {
@@ -276,6 +278,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		return false, bytesWritten, nil
 	}
 	if s.finalError != nil {
+		s.dataForWriting = nil
 		if s.cancelled {
 			s.cancellationFlagged = true
 		}
@@ -570,7 +573,7 @@ func (s *sendStream) updateSendWindow(limit protocol.ByteCount) {
 		return
 	}
 	s.mutex.Lock()
-	hasStreamData := s.dataForWriting != nil || s.nextFrame != nil
+	hasStreamData := s.finalError == nil && (s.dataForWriting != nil || s.nextFrame != nil)
 	s.mutex.Unlock()
 	if hasStreamData {
 		s.sender.onHasStreamData(s.streamID, s)

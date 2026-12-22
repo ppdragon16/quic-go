@@ -254,6 +254,9 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 		return nil, fmt.Errorf("http3: failed to read response headers: %w", err)
 	}
 	res := s.response
+	// Reset response fields that might have been set by a preceding 1xx informational response.
+	res.Trailer = nil
+	res.Uncompressed = false
 	err = updateResponseFromHeadersIncremental(res, s.decoder.Decode(headerBlock), int(s.maxHeaderBytes))
 	if err != nil {
 		var qpackErr *qpackError

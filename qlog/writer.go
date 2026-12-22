@@ -107,8 +107,9 @@ func (w *writer) close() error {
 	close(w.events)
 	w.mu.Unlock()
 	<-w.runStopped
+	closeErr := w.w.Close()
 	if w.encodeErr != nil {
 		return w.encodeErr
 	}
-	return w.w.Close()
+	return closeErr
 }

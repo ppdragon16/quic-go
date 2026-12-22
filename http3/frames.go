@@ -38,8 +38,12 @@ func (p *frameParser) ParseNext() (frame, error) {
 	}
 	qr := p.qr
 	for {
-		t, err := quicvarint.Read(qr)
+		cbr := countingByteReader{ByteReader: qr}
+		t, err := quicvarint.Read(&cbr)
 		if err != nil {
+			if errors.Is(err, io.EOF) && cbr.Read > 0 {
+				err = io.ErrUnexpectedEOF
+			}
 			if p.unknownFrameHandler != nil {
 				hijacked, err := p.unknownFrameHandler(0, err)
 				if err != nil {
@@ -64,6 +68,9 @@ func (p *frameParser) ParseNext() (frame, error) {
 		}
 		l, err := quicvarint.Read(qr)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 
@@ -133,8 +140,8 @@ func parseSettingsFrame(r io.Reader, l uint64) (*settingsFrame, error) {
 	}
 	buf := make([]byte, l)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
 		}
 		return nil, err
 	}
@@ -220,6 +227,9 @@ func parseGoAwayFrame(r io.ByteReader, l uint64) (*goAwayFrame, error) {
 	cbr := countingByteReader{ByteReader: r}
 	id, err := quicvarint.Read(&cbr)
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	if uint64(cbr.Read) != l {

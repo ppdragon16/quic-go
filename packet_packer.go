@@ -470,7 +470,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, false, now, v)
+			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, size > 0, now, v)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -481,7 +481,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 				return nil, err
 			}
 			if zeroRTTSealer != nil {
-				zeroRTTHdr, zeroRTTPayload = p.maybeGetAppDataPacketFor0RTT(zeroRTTSealer, maxSize-size, now, v)
+				zeroRTTHdr, zeroRTTPayload = p.maybeGetAppDataPacketFor0RTT(zeroRTTSealer, maxSize-size, size > 0, now, v)
 				if zeroRTTPayload.length > 0 {
 					size += p.longHeaderPacketLength(zeroRTTHdr, zeroRTTPayload, v) + protocol.ByteCount(zeroRTTSealer.Overhead())
 				}
@@ -739,6 +739,7 @@ func (p *packetPacker) maybeGetCryptoPacket(
 func (p *packetPacker) maybeGetAppDataPacketFor0RTT(
 	sealer sealer,
 	maxPacketSize protocol.ByteCount,
+	sizeCapped bool,
 	now time.Time,
 	v protocol.Version,
 ) (*wire.ExtendedHeader, payload) {
@@ -748,30 +749,30 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(
 
 	hdr := p.getLongHeader(protocol.Encryption0RTT, v)
 	maxPayloadSize := maxPacketSize - hdr.GetLength(v) - protocol.ByteCount(sealer.Overhead())
-	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, false, now, v)
+	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, sizeCapped, now, v)
 }
 
 func (p *packetPacker) maybeGetShortHeaderPacket(
 	sealer handshake.ShortHeaderSealer,
 	hdrLen, maxPacketSize protocol.ByteCount,
-	onlyAck, ackAllowed, cappedByGSO bool,
+	onlyAck, ackAllowed, sizeCapped bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
-	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, ackAllowed, cappedByGSO, now, v)
+	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, ackAllowed, sizeCapped, now, v)
 }
 
 func (p *packetPacker) maybeGetAppDataPacket(
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed, cappedByGSO bool,
+	onlyAck, ackAllowed, sizeCapped bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
 	if maxPayloadSize <= 0 {
 		return payload{}
 	}
-	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, cappedByGSO, now, v)
+	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, sizeCapped, now, v)
 
 	// check if we have anything to send.
 	// A queued DATAGRAM counts as something to send even though it no longer
@@ -811,7 +812,7 @@ func (p *packetPacker) maybeGetAppDataPacket(
 
 func (p *packetPacker) composeNextPacket(
 	maxFrameSize protocol.ByteCount,
-	onlyAck, ackAllowed, cappedByGSO bool,
+	onlyAck, ackAllowed, sizeCapped bool,
 	now time.Time,
 	v protocol.Version,
 ) payload {
@@ -842,9 +843,10 @@ func (p *packetPacker) composeNextPacket(
 				pl.datagram = f
 				pl.length += size
 				p.datagramQueue.Pop()
-			} else if !hasAck && !cappedByGSO {
+			} else if !hasAck && !sizeCapped {
 				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK,
-				// and the packet size wasn't artificially capped by an in-progress GSO batch.
+				// and the packet size wasn't artificially capped by an in-progress GSO batch
+				// or a coalesced Initial/Handshake packet.
 				// Discard this frame. There's no point in retrying this in the next packet,
 				// as it's unlikely that the available packet size will increase.
 				// The frame was dropped, never packed: return it to the pool.
@@ -852,8 +854,8 @@ func (p *packetPacker) composeNextPacket(
 				p.datagramQueue.Pop()
 			}
 			// If the DATAGRAM frame was too large because the packet contained an ACK
-			// or because maxFrameSize was capped to the current GSO segment size,
-			// we'll try to send it out later at full maxPacketSize.
+			// or because maxFrameSize was capped to the current GSO segment size or
+			// coalesced packet remainder, we'll try to send it out later at full maxPacketSize.
 		}
 	}
 

@@ -88,6 +88,7 @@ func parseHeaders(headers []qpack.HeaderField, isRequest bool) (header, error) {
 func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit int) (header, error) {
 	hdr := header{Headers: make(http.Header)}
 	var readFirstRegularHeader, readContentLength bool
+	var seenPseudo uint8
 	var contentLengthStr string
 	for {
 		h, err := decode()
@@ -114,23 +115,34 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 				return header{}, fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
 			}
 			var isResponsePseudoHeader bool // pseudo headers are either valid for requests or for responses
+			var pseudoBit uint8
 			switch h.Name {
 			case ":path":
+				pseudoBit = 1 << 0
 				hdr.Path = h.Value
 			case ":method":
+				pseudoBit = 1 << 1
 				hdr.Method = h.Value
 			case ":authority":
+				pseudoBit = 1 << 2
 				hdr.Authority = h.Value
 			case ":protocol":
+				pseudoBit = 1 << 3
 				hdr.Protocol = h.Value
 			case ":scheme":
+				pseudoBit = 1 << 4
 				hdr.Scheme = h.Value
 			case ":status":
+				pseudoBit = 1 << 5
 				hdr.Status = h.Value
 				isResponsePseudoHeader = true
 			default:
 				return header{}, fmt.Errorf("unknown pseudo header: %s", h.Name)
 			}
+			if seenPseudo&pseudoBit != 0 {
+				return header{}, fmt.Errorf("duplicate pseudo header: %s", h.Name)
+			}
+			seenPseudo |= pseudoBit
 			if isRequest && isResponsePseudoHeader {
 				return header{}, fmt.Errorf("invalid request pseudo header: %s", h.Name)
 			}
@@ -198,6 +210,23 @@ func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Head
 		}
 		if field.IsPseudo() {
 			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", field.Name)
+		}
+		if strings.ToLower(field.Name) != field.Name {
+			return nil, fmt.Errorf("header field is not lower-case: %s", field.Name)
+		}
+		if !httpguts.ValidHeaderFieldName(field.Name) {
+			return nil, fmt.Errorf("invalid header field name: %q", field.Name)
+		}
+		if !httpguts.ValidHeaderFieldValue(field.Value) {
+			return nil, fmt.Errorf("invalid header field value for %s: %q", field.Name, field.Value)
+		}
+		for _, invalidField := range invalidHeaderFields {
+			if field.Name == invalidField {
+				return nil, fmt.Errorf("invalid header field name: %q", field.Name)
+			}
+		}
+		if field.Name == "te" && field.Value != "trailers" {
+			return nil, fmt.Errorf("invalid TE header field value: %q", field.Value)
 		}
 		h.Add(field.Name, field.Value)
 	}

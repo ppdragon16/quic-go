@@ -122,3 +122,115 @@ func TestClientDoRequestCancelsStreamOnTooMany1xx(t *testing.T) {
 	require.Nil(t, res)
 	require.ErrorContains(t, err, "too many 1xx")
 }
+
+func TestParseHeadersRejectsDuplicatePseudoHeaders(t *testing.T) {
+	_, err := requestFromHeaders([]qpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":method", Value: "POST"},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: "example.com"},
+		{Name: ":path", Value: "/"},
+	})
+	require.ErrorContains(t, err, "duplicate pseudo header: :method")
+
+	err = updateResponseFromHeaders(&http.Response{}, []qpack.HeaderField{
+		{Name: ":status", Value: "200"},
+		{Name: ":status", Value: "404"},
+	})
+	require.ErrorContains(t, err, "duplicate pseudo header: :status")
+}
+
+func TestParseTrailersValidatesFields(t *testing.T) {
+	invalidCases := []qpack.HeaderField{
+		{Name: "Upper-Case", Value: "v"},
+		{Name: "bad@name", Value: "v"},
+		{Name: "x-ok", Value: "bad\nval"},
+		{Name: "connection", Value: "close"},
+		{Name: "transfer-encoding", Value: "chunked"},
+		{Name: "te", Value: "gzip"},
+	}
+	for _, hf := range invalidCases {
+		_, err := parseTrailers([]qpack.HeaderField{hf})
+		require.Error(t, err, "expected error for trailer %+v", hf)
+	}
+	hdr, err := parseTrailers([]qpack.HeaderField{
+		{Name: "x-checksum", Value: "abc123"},
+		{Name: "te", Value: "trailers"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "abc123", hdr.Get("X-Checksum"))
+}
+
+func TestReadResponseResetsTrailerAndUncompressedAfter1xx(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	qstr := mockquic.NewMockStream(ctrl)
+
+	encodeResp := func(fields ...qpack.HeaderField) []byte {
+		var hdrBuf bytes.Buffer
+		enc := qpack.NewEncoder(&hdrBuf)
+		for _, f := range fields {
+			require.NoError(t, enc.WriteField(f))
+		}
+		var out bytes.Buffer
+		out.Write((&headersFrame{Length: uint64(hdrBuf.Len())}).Append(nil))
+		out.Write(hdrBuf.Bytes())
+		return out.Bytes()
+	}
+
+	var respBuf bytes.Buffer
+	respBuf.Write(encodeResp(
+		qpack.HeaderField{Name: ":status", Value: "103"},
+		qpack.HeaderField{Name: "trailer", Value: "X-Leaked"},
+		qpack.HeaderField{Name: "content-encoding", Value: "gzip"},
+	))
+	respBuf.Write(encodeResp(
+		qpack.HeaderField{Name: ":status", Value: "200"},
+	))
+
+	qstr.EXPECT().Read(gomock.Any()).DoAndReturn(func(b []byte) (int, error) { return respBuf.Read(b) }).AnyTimes()
+
+	cc := &ClientConn{
+		requestWriter: newRequestWriter(),
+		decoder:       qpack.NewDecoder(),
+	}
+	str := newRequestStream(
+		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
+		cc.requestWriter,
+		nil,
+		cc.decoder,
+		false, // compression enabled
+		defaultMaxResponseHeaderBytes,
+		&http.Response{},
+		nil,
+	)
+	str.requestedGzip = true
+
+	res1xx, err := str.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, 103, res1xx.StatusCode)
+	require.NotNil(t, res1xx.Trailer)
+	require.True(t, res1xx.Uncompressed)
+
+	resFinal, err := str.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, 200, resFinal.StatusCode)
+	require.Nil(t, resFinal.Trailer)
+	require.False(t, resFinal.Uncompressed)
+}
+
+func TestFrameParserTruncatedHeaderVarintReturnsUnexpectedEOF(t *testing.T) {
+	// 2-byte varint prefix (0x41) truncated after 1 byte -> io.ErrUnexpectedEOF.
+	fp := frameParser{r: bytes.NewReader([]byte{0x41})}
+	_, err := fp.ParseNext()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Valid type byte (0x00 DATA) followed by EOF before length -> io.ErrUnexpectedEOF.
+	fp = frameParser{r: bytes.NewReader([]byte{0x00})}
+	_, err = fp.ParseNext()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Clean EOF at frame boundary -> io.EOF.
+	fp = frameParser{r: bytes.NewReader(nil)}
+	_, err = fp.ParseNext()
+	require.ErrorIs(t, err, io.EOF)
+}

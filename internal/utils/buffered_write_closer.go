@@ -19,8 +19,10 @@ func NewBufferedWriteCloser(writer *bufio.Writer, closer io.Closer) io.WriteClos
 }
 
 func (h bufferedWriteCloser) Close() error {
-	if err := h.Writer.Flush(); err != nil {
-		return err
+	flushErr := h.Writer.Flush()
+	closeErr := h.Closer.Close()
+	if flushErr != nil {
+		return flushErr
 	}
-	return h.Closer.Close()
+	return closeErr
 }

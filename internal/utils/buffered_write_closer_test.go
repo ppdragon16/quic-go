@@ -2,24 +2,30 @@ package utils
 
 import (
 	"bufio"
-	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-type nopCloser struct{}
+type failingWriteCloser struct {
+	writeErr error
+	closed   bool
+}
 
-func (nopCloser) Close() error { return nil }
+func (f *failingWriteCloser) Write(p []byte) (int, error) { return 0, f.writeErr }
+func (f *failingWriteCloser) Close() error {
+	f.closed = true
+	return nil
+}
 
-func TestBufferedWriteCloserFlushBeforeClosing(t *testing.T) {
-	buf := &bytes.Buffer{}
-
-	w := bufio.NewWriter(buf)
-	wc := NewBufferedWriteCloser(w, &nopCloser{})
-	_, err := wc.Write([]byte("foobar"))
+func TestBufferedWriteCloserAlwaysClosesOnFlushError(t *testing.T) {
+	wantErr := errors.New("disk full")
+	fwc := &failingWriteCloser{writeErr: wantErr}
+	bwc := NewBufferedWriteCloser(bufio.NewWriterSize(fwc, 64), fwc)
+	_, err := bwc.Write([]byte("hello"))
 	require.NoError(t, err)
-	require.Zero(t, buf.Len())
-	require.NoError(t, wc.Close())
-	require.Equal(t, "foobar", buf.String())
+	err = bwc.Close()
+	require.ErrorIs(t, err, wantErr)
+	require.True(t, fwc.closed, "underlying closer must still be closed when Flush fails")
 }

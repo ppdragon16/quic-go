@@ -151,7 +151,11 @@ var _ = Describe("Frames", func() {
 				copy(b, data[:i])
 				fp := frameParser{r: bytes.NewReader(b)}
 				_, err := fp.ParseNext()
-				Expect(err).To(MatchError(io.EOF))
+				if i == 0 {
+					Expect(err).To(MatchError(io.EOF))
+				} else {
+					Expect(err).To(MatchError(io.ErrUnexpectedEOF))
+				}
 			}
 		})
 
@@ -290,7 +294,11 @@ var _ = Describe("Frames", func() {
 			for i := range data {
 				fp := frameParser{r: bytes.NewReader(data[:i])}
 				_, err := fp.ParseNext()
-				Expect(err).To(MatchError(io.EOF))
+				if i == 0 {
+					Expect(err).To(MatchError(io.EOF))
+				} else {
+					Expect(err).To(MatchError(io.ErrUnexpectedEOF))
+				}
 			}
 		})
 	})
