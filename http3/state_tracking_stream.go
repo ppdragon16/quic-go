@@ -25,8 +25,9 @@ type stateTrackingStream struct {
 	sendErr error
 	recvErr error
 
-	clearer streamClearer
-	setter  errorSetter
+	clearer       streamClearer
+	setter        errorSetter
+	stopAfterFunc func() bool
 }
 
 type streamClearer interface {
@@ -45,7 +46,7 @@ func newStateTrackingStream(s quic.Stream, clearer streamClearer, setter errorSe
 		setter:  setter,
 	}
 
-	context.AfterFunc(s.Context(), func() {
+	t.stopAfterFunc = context.AfterFunc(s.Context(), func() {
 		t.closeSend(context.Cause(s.Context()))
 	})
 
@@ -87,11 +88,17 @@ func (s *stateTrackingStream) closeReceive(e error) {
 }
 
 func (s *stateTrackingStream) Close() error {
+	if s.stopAfterFunc != nil {
+		s.stopAfterFunc()
+	}
 	s.closeSend(errors.New("write on closed stream"))
 	return s.Stream.Close()
 }
 
 func (s *stateTrackingStream) CancelWrite(e quic.StreamErrorCode) {
+	if s.stopAfterFunc != nil {
+		s.stopAfterFunc()
+	}
 	s.closeSend(&quic.StreamError{StreamID: s.Stream.StreamID(), ErrorCode: e})
 	s.Stream.CancelWrite(e)
 }

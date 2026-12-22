@@ -62,7 +62,6 @@ func newStream(str quic.Stream, conn *connection, datagrams *datagrammer, parseT
 		Stream:       str,
 		conn:         conn,
 		fp:           frameParser{r: str, conn: conn},
-		buf:          make([]byte, 16),
 		datagrams:    datagrams,
 		parseTrailer: parseTrailer,
 	}
@@ -179,6 +178,7 @@ type requestStream struct {
 	requestWriter      *requestWriter
 	maxHeaderBytes     uint64
 	reqDone            chan<- struct{}
+	onReqDone          func()
 	disableCompression bool
 	response           *http.Response
 	trace              *httptrace.ClientTrace
@@ -304,6 +304,7 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
 	// See section 4.1.2 of RFC 9114.
 	respBody := newResponseBody(s.stream, res.ContentLength, s.reqDone)
+	respBody.onReqDone = s.onReqDone
 
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200

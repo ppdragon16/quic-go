@@ -680,7 +680,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 			)
 		}
 	}
-	fp := &frameParser{conn: conn, r: str, unknownFrameHandler: ufh}
+	fp := frameParser{conn: conn, r: str, unknownFrameHandler: ufh}
 	frame, err := fp.ParseNext()
 	if err != nil {
 		if !errors.Is(err, errHijacked) {
@@ -744,6 +744,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 		contentLength = req.ContentLength
 	}
 	hstr := newStream(str, conn, datagrams, nil)
+	hstr.fp.qr = fp.qr
 	body := newRequestBody(hstr, contentLength, conn.Context(), conn.ReceivedSettings(), conn.Settings)
 	req.Body = body
 
@@ -753,7 +754,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 
 	ctx, cancel := context.WithCancel(conn.Context())
 	req = req.WithContext(ctx)
-	context.AfterFunc(str.Context(), cancel)
+	stopCancel := context.AfterFunc(str.Context(), cancel)
 
 	r := newResponseWriter(hstr, conn, req.Method == http.MethodHead, s.Logger)
 	handler := s.Handler
@@ -811,10 +812,15 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 
 	// abort the stream when there is a panic
 	if panicked {
+		stopCancel()
+		cancel()
 		str.CancelRead(quic.StreamErrorCode(ErrCodeInternalError))
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
 		return
 	}
+
+	stopCancel()
+	cancel()
 
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))

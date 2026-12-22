@@ -225,11 +225,10 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	reqDone := make(chan struct{})
 	str, err := c.connection.openRequestStream(
 		req.Context(),
 		c.requestWriter,
-		reqDone,
+		nil,
 		c.disableCompression,
 		c.maxResponseHeaderBytes,
 	)
@@ -238,23 +237,26 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	// Request Cancellation:
-	// This go routine keeps running even after RoundTripOpt() returns.
-	// It is shut down when the application is done processing the body.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		select {
-		case <-req.Context().Done():
+	// Avoid spawning a goroutine on every request. When the request context is
+	// cancelable, register an AfterFunc that is stopped as soon as the response
+	// body finishes or doRequest returns an error.
+	var stopCancel func() bool
+	var cancelDone chan struct{}
+	if req.Context().Done() != nil {
+		cancelDone = make(chan struct{})
+		stopCancel = context.AfterFunc(req.Context(), func() {
+			defer close(cancelDone)
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
-		case <-reqDone:
-		}
-	}()
+		})
+		str.onReqDone = func() { _ = stopCancel() }
+	}
 
 	rsp, err := c.doRequest(req, str)
 	if err != nil { // if any error occurred
-		close(reqDone)
-		<-done
+		if stopCancel != nil && !stopCancel() {
+			<-cancelDone
+		}
 		return nil, maybeReplaceError(err)
 	}
 	return rsp, maybeReplaceError(err)

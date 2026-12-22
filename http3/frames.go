@@ -25,9 +25,10 @@ type frameParser struct {
 	conn                quic.Connection
 	unknownFrameHandler unknownFrameHandlerFunc
 
-	// Reusable frame structs returned by ParseNext to avoid per-frame heap
-	// allocations on the streaming DATA/HEADERS read path. Callers do not
-	// retain the returned pointer across subsequent ParseNext calls.
+	// Reusable frame structs and byte counter returned/used by ParseNext to avoid
+	// per-frame heap allocations on the streaming DATA/HEADERS read path. Callers
+	// do not retain the returned pointer across subsequent ParseNext calls.
+	cbr          countingByteReader
 	dataFrame    dataFrame
 	headersFrame headersFrame
 }
@@ -38,10 +39,11 @@ func (p *frameParser) ParseNext() (frame, error) {
 	}
 	qr := p.qr
 	for {
-		cbr := countingByteReader{ByteReader: qr}
-		t, err := quicvarint.Read(&cbr)
+		p.cbr.ByteReader = qr
+		p.cbr.Read = 0
+		t, err := quicvarint.Read(&p.cbr)
 		if err != nil {
-			if errors.Is(err, io.EOF) && cbr.Read > 0 {
+			if errors.Is(err, io.EOF) && p.cbr.Read > 0 {
 				err = io.ErrUnexpectedEOF
 			}
 			if p.unknownFrameHandler != nil {

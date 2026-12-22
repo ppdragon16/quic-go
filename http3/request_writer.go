@@ -168,7 +168,6 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 
 	// Write the headers.
 	enumerateHeaders(func(name, value string) {
-		name = lowerHeaderName(name)
 		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)

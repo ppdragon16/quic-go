@@ -101,7 +101,6 @@ func newResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.L
 		str:        str,
 		conn:       conn,
 		header:     http.Header{},
-		buf:        make([]byte, frameHeaderLen),
 		contentLen: -1,
 		isHead:     isHead,
 		logger:     logger,
@@ -282,12 +281,12 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	w.buf = df.Append(w.buf[:0])
 	hdrLen := len(w.buf)
 	if len(w.smallResponseBuf) == 0 && len(p) > 0 {
-		// Coalesce DATA frame header + first MTU chunk into a stack buffer.
-		var stackBuf [protocol.MaxPacketBufferSize]byte
-		chunk := min(len(p), len(stackBuf)-hdrLen)
-		copy(stackBuf[:hdrLen], w.buf)
-		copy(stackBuf[hdrLen:hdrLen+chunk], p[:chunk])
-		written, err := w.str.writeUnframed(stackBuf[:hdrLen+chunk])
+		// Coalesce DATA frame header + first MTU chunk into reusable w.buf
+		// (capped to MaxPacketBufferSize) instead of a local array that
+		// escapes to the heap across the quic.Stream.Write interface call.
+		chunk := min(len(p), protocol.MaxPacketBufferSize-hdrLen)
+		w.buf = append(w.buf, p[:chunk]...)
+		written, err := w.str.writeUnframed(w.buf)
 		if err != nil {
 			rerr := maybeReplaceError(err)
 			if written > 0 {

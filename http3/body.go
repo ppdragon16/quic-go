@@ -94,9 +94,10 @@ type hijackableBody struct {
 	body body
 
 	// only set for the http.Response
-	// The channel is closed when the user is done with this response:
+	// The channel is closed / callback invoked when the user is done with this response:
 	// either when Read() errors, or when Close() is called.
 	reqDone     chan<- struct{}
+	onReqDone   func()
 	reqDoneOnce sync.Once
 }
 
@@ -118,9 +119,14 @@ func (r *hijackableBody) Read(b []byte) (int, error) {
 }
 
 func (r *hijackableBody) requestDone() {
-	if r.reqDone != nil {
+	if r.reqDone != nil || r.onReqDone != nil {
 		r.reqDoneOnce.Do(func() {
-			close(r.reqDone)
+			if r.reqDone != nil {
+				close(r.reqDone)
+			}
+			if r.onReqDone != nil {
+				r.onReqDone()
+			}
 		})
 	}
 }
