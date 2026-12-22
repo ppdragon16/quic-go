@@ -90,6 +90,11 @@ func getDatagramBufPool() *datagramBufPoolT {
 
 type datagramBufPoolT struct {
 	pool *utils.Pool[[]byte]
+
+	gets   atomic.Uint64
+	puts   atomic.Uint64
+	hits   atomic.Uint64
+	allocs atomic.Uint64
 }
 
 func newDatagramBufPool() *datagramBufPoolT {
@@ -106,7 +111,14 @@ func newDatagramBufPool() *datagramBufPoolT {
 }
 
 func (p *datagramBufPoolT) Get() []byte {
-	return p.pool.Get()[:0]
+	p.gets.Add(1)
+	buf, hit := p.pool.GetWithHit()
+	if hit {
+		p.hits.Add(1)
+	} else {
+		p.allocs.Add(1)
+	}
+	return buf[:0]
 }
 
 func (p *datagramBufPoolT) Put(b []byte) {
@@ -115,11 +127,38 @@ func (p *datagramBufPoolT) Put(b []byte) {
 		// reclaim it instead of pinning a large allocation in the pool.
 		return
 	}
+	p.puts.Add(1)
 	p.pool.Put(b[:0])
 }
 
 func (p *datagramBufPoolT) clear() {
 	p.pool.Clear()
+}
+
+func (p *datagramBufPoolT) stats() PoolStats {
+	return PoolStats{
+		Gets:      p.gets.Load(),
+		Puts:      p.puts.Load(),
+		RingHit:   p.hits.Load(),
+		Alloc:     p.allocs.Load(),
+		Occupancy: p.pool.Len(),
+		Max:       maxDatagramBufPoolLen,
+		ByteSize:  protocol.MaxPacketBufferSize,
+	}
+}
+
+// DatagramBufferPoolStats returns a snapshot of the package-level QUIC
+// DATAGRAM receive buffer pool. The pool is lazily initialized, so an unused
+// process reports zero occupancy with the pool's configured limit and buffer
+// size instead of forcing initialization.
+func DatagramBufferPoolStats() PoolStats {
+	if !datagramBufPoolReady.Load() {
+		return PoolStats{
+			Max:      maxDatagramBufPoolLen,
+			ByteSize: protocol.MaxPacketBufferSize,
+		}
+	}
+	return datagramBufPool.stats()
 }
 
 type datagramQueue struct {

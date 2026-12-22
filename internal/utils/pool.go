@@ -77,6 +77,13 @@ func shardHint(mask uintptr) int {
 
 // Get returns a pooled value, or a fresh one from newFn when empty.
 func (p *Pool[T]) Get() T {
+	v, _ := p.GetWithHit()
+	return v
+}
+
+// GetWithHit is like Get, but also reports whether the value came from the
+// pool. A false hit means newFn was called.
+func (p *Pool[T]) GetWithHit() (T, bool) {
 	nShards := len(p.shards)
 	start := shardHint(p.shardMask)
 
@@ -90,7 +97,7 @@ func (p *Pool[T]) Get() T {
 			s.buf = s.buf[:n-1]
 			s.count.Store(int32(n - 1))
 			s.mu.Unlock()
-			return v
+			return v, true
 		}
 		s.mu.Unlock()
 	}
@@ -109,12 +116,12 @@ func (p *Pool[T]) Get() T {
 			s.buf = s.buf[:n-1]
 			s.count.Store(int32(n - 1))
 			s.mu.Unlock()
-			return v
+			return v, true
 		}
 		s.mu.Unlock()
 	}
 
-	return p.newFn()
+	return p.newFn(), false
 }
 
 // Put returns a value to the pool. Values beyond the bound are dropped and

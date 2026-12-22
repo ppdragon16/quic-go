@@ -52,3 +52,19 @@ func TestPoolWorksForSlices(t *testing.T) {
 		t.Fatalf("pooled slice lost its capacity: cap=%d, want 4", cap(got))
 	}
 }
+
+func TestPoolGetWithHit(t *testing.T) {
+	p := NewPool(func() *pooledObj { return &pooledObj{} }, 4)
+	first, hit := p.GetWithHit()
+	if hit {
+		t.Fatal("empty pool reported a hit")
+	}
+	p.Put(first)
+	second, hit := p.GetWithHit()
+	if !hit {
+		t.Fatal("pooled value reported a miss")
+	}
+	if second != first {
+		t.Fatalf("pool returned %p, want %p", second, first)
+	}
+}

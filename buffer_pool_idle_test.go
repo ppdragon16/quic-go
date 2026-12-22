@@ -72,3 +72,23 @@ func TestIdleBufferPoolRelease(t *testing.T) {
 	t.Fatalf("pools were not released after idle: normal=%d large=%d datagram=%d",
 		bufferStats.Occupancy, largeStats.Occupancy, datagrams.pool.Len())
 }
+
+func TestDatagramBufferPoolStats(t *testing.T) {
+	before := DatagramBufferPoolStats()
+	datagrams := getDatagramBufPool()
+	datagrams.Put(datagrams.Get())
+	after := DatagramBufferPoolStats()
+
+	if after.ByteSize != 1452 || after.Max != 1024 {
+		t.Fatalf("unexpected datagram pool limits: byteSize=%d max=%d", after.ByteSize, after.Max)
+	}
+	if after.Gets != before.Gets+1 || after.Puts != before.Puts+1 {
+		t.Fatalf("unexpected datagram get/put counts: before=%+v after=%+v", before, after)
+	}
+	if after.RingHit+after.Alloc != after.Gets {
+		t.Fatalf("datagram hits+allocs=%d != gets=%d", after.RingHit+after.Alloc, after.Gets)
+	}
+	if after.Occupancy == 0 {
+		t.Fatal("datagram pool did not retain the returned buffer")
+	}
+}
