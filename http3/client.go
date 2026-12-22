@@ -2,7 +2,6 @@ package http3
 
 import (
 	"context"
-	xtls "crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -397,17 +396,7 @@ func (c *ClientConn) doRequest(req *http.Request, str *requestStream) (*http.Res
 		}
 		break
 	}
-	connState := c.connection.ConnectionState().TLS
-	res.TLS = &xtls.ConnectionState{
-		Version:                    connState.Version,
-		HandshakeComplete:          connState.HandshakeComplete,
-		DidResume:                  connState.DidResume,
-		CipherSuite:                connState.CipherSuite,
-		NegotiatedProtocol:         connState.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual: connState.NegotiatedProtocolIsMutual,
-		ServerName:                 connState.ServerName,
-		PeerCertificates:           connState.PeerCertificates,
-	}
+	res.TLS = c.connection.tlsConnectionState()
 	res.Request = req
 	return res, nil
 }

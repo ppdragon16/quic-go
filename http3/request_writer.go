@@ -103,81 +103,69 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		method = http.MethodGet
 	}
 
-	enumerateHeaders := func(f func(name, value string)) {
-		// 8.1.2.3 Request Pseudo-Header Fields
-		// The :path pseudo-header field includes the path and query parts of the
-		// target URI (the path-absolute production and optionally a '?' character
-		// followed by the query production (see Sections 3.3 and 3.4 of
-		// [RFC3986]).
-		f(":authority", host)
-		f(":method", method)
-		if method != http.MethodConnect || isExtendedConnect {
-			f(":path", path)
-			f(":scheme", req.URL.Scheme)
-		}
-		if isExtendedConnect {
-			f(":protocol", req.Proto)
-		}
-		if trailers != "" {
-			f("trailer", trailers)
-		}
-
-		var didUA bool
-		for k, vv := range req.Header {
-			if strings.EqualFold(k, "host") || strings.EqualFold(k, "content-length") {
-				// Host is :authority, already sent.
-				// Content-Length is automatic, set below.
-				continue
-			} else if strings.EqualFold(k, "connection") || strings.EqualFold(k, "proxy-connection") ||
-				strings.EqualFold(k, "transfer-encoding") || strings.EqualFold(k, "upgrade") ||
-				strings.EqualFold(k, "keep-alive") {
-				// Per 8.1.2.2 Connection-Specific Header
-				// Fields, don't send connection-specific
-				// fields. We have already checked if any
-				// are error-worthy so just ignore the rest.
-				continue
-			} else if strings.EqualFold(k, "user-agent") {
-				// Match Go's http1 behavior: at most one
-				// User-Agent. If set to nil or empty string,
-				// then omit it. Otherwise if not mentioned,
-				// include the default (below).
-				didUA = true
-				if len(vv) < 1 {
-					continue
-				}
-				vv = vv[:1]
-				if vv[0] == "" {
-					continue
-				}
-
-			}
-
-			lowerK := lowerHeaderName(k)
-			for _, v := range vv {
-				f(lowerK, v)
-			}
-		}
-		if shouldSendReqContentLength(method, contentLength) {
-			f("content-length", strconv.FormatInt(contentLength, 10))
-		}
-		if addGzipHeader {
-			f("accept-encoding", "gzip")
-		}
-		if !didUA {
-			f("user-agent", defaultUserAgent)
-		}
-	}
-
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceHeaders := traceHasWroteHeaderField(trace)
-
-	// Write the headers.
-	enumerateHeaders(func(name, value string) {
+	writeField := func(name, value string) {
 		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)
 		}
-	})
+	}
+
+	// 8.1.2.3 Request Pseudo-Header Fields
+	// The :path pseudo-header field includes the path and query parts of the
+	// target URI (the path-absolute production and optionally a '?' character
+	// followed by the query production (see Sections 3.3 and 3.4 of [RFC3986]).
+	writeField(":authority", host)
+	writeField(":method", method)
+	if method != http.MethodConnect || isExtendedConnect {
+		writeField(":path", path)
+		writeField(":scheme", req.URL.Scheme)
+	}
+	if isExtendedConnect {
+		writeField(":protocol", req.Proto)
+	}
+	if trailers != "" {
+		writeField("trailer", trailers)
+	}
+
+	var didUA bool
+	for k, vv := range req.Header {
+		lowerK := lowerHeaderName(k)
+		switch lowerK {
+		case "host", "content-length":
+			// Host is :authority, already sent.
+			// Content-Length is automatic, set below.
+			continue
+		case "connection", "proxy-connection", "transfer-encoding", "upgrade", "keep-alive":
+			// Per 8.1.2.2 Connection-Specific Header Fields, don't send
+			// connection-specific fields.
+			continue
+		case "user-agent":
+			// Match Go's http1 behavior: at most one User-Agent.
+			// If set to nil or empty string, omit it; otherwise include default below.
+			didUA = true
+			if len(vv) < 1 {
+				continue
+			}
+			vv = vv[:1]
+			if vv[0] == "" {
+				continue
+			}
+		}
+		for _, v := range vv {
+			writeField(lowerK, v)
+		}
+	}
+	if shouldSendReqContentLength(method, contentLength) {
+		writeField("content-length", strconv.FormatInt(contentLength, 10))
+	}
+	if addGzipHeader {
+		writeField("accept-encoding", "gzip")
+	}
+	if !didUA {
+		writeField("user-agent", defaultUserAgent)
+	}
 
 	return nil
 }

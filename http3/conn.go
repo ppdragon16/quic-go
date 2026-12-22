@@ -1,7 +1,9 @@
 package http3
 
 import (
+	"bytes"
 	"context"
+	xtls "crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -62,6 +64,63 @@ type connection struct {
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
 	closed      bool
+
+	// Cached immutable TLS state (after handshake completes) and formatted
+	// remote UDP address to avoid per-request locks and heap allocations.
+	cachedTLSState   atomic.Pointer[xtls.ConnectionState]
+	cachedRemoteAddr atomic.Pointer[cachedUDPAddr]
+}
+
+type cachedUDPAddr struct {
+	ip   net.IP
+	port int
+	zone string
+	str  string
+}
+
+func (c *connection) tlsConnectionState() *xtls.ConnectionState {
+	if st := c.cachedTLSState.Load(); st != nil {
+		return st
+	}
+	connState := c.Connection.ConnectionState().TLS
+	st := &xtls.ConnectionState{
+		Version:                    connState.Version,
+		HandshakeComplete:          connState.HandshakeComplete,
+		DidResume:                  connState.DidResume,
+		CipherSuite:                connState.CipherSuite,
+		NegotiatedProtocol:         connState.NegotiatedProtocol,
+		NegotiatedProtocolIsMutual: connState.NegotiatedProtocolIsMutual,
+		ServerName:                 connState.ServerName,
+		PeerCertificates:           connState.PeerCertificates,
+	}
+	if connState.HandshakeComplete {
+		c.cachedTLSState.Store(st)
+	}
+	return st
+}
+
+func (c *connection) remoteAddrString() string {
+	addr := c.Connection.RemoteAddr()
+	if u, ok := addr.(*net.UDPAddr); ok {
+		if cur := c.cachedRemoteAddr.Load(); cur != nil &&
+			cur.port == u.Port && cur.zone == u.Zone && bytes.Equal(cur.ip, u.IP) {
+			return cur.str
+		}
+		s := u.String()
+		ipCopy := make(net.IP, len(u.IP))
+		copy(ipCopy, u.IP)
+		c.cachedRemoteAddr.Store(&cachedUDPAddr{
+			ip:   ipCopy,
+			port: u.Port,
+			zone: u.Zone,
+			str:  s,
+		})
+		return s
+	}
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
 }
 
 func newConnection(

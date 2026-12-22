@@ -3,7 +3,6 @@ package http3
 import (
 	"bytes"
 	"context"
-	xtls "crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -724,18 +723,8 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 		return
 	}
 
-	connState := conn.ConnectionState().TLS
-	req.TLS = &xtls.ConnectionState{
-		Version:                    connState.Version,
-		HandshakeComplete:          connState.HandshakeComplete,
-		DidResume:                  connState.DidResume,
-		CipherSuite:                connState.CipherSuite,
-		NegotiatedProtocol:         connState.NegotiatedProtocol,
-		NegotiatedProtocolIsMutual: connState.NegotiatedProtocolIsMutual,
-		ServerName:                 connState.ServerName,
-		PeerCertificates:           connState.PeerCertificates,
-	}
-	req.RemoteAddr = conn.RemoteAddr().String()
+	req.TLS = conn.tlsConnectionState()
+	req.RemoteAddr = conn.remoteAddrString()
 
 	// Check that the client doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
 	// See section 4.1.2 of RFC 9114.

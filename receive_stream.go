@@ -118,6 +118,46 @@ func (s *receiveStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadByte implements io.ByteReader so varint readers (e.g. HTTP/3 frame
+// parsers) can read stream bytes directly without allocating a wrapper or
+// taking the multi-frame copy loop on the common in-frame fast path.
+func (s *receiveStream) ReadByte() (byte, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	s.mutex.Lock()
+	var b byte
+	var err error
+	var queuedStreamWindowUpdate, queuedConnWindowUpdate, completed bool
+	if !s.cancelledRemotely && !s.cancelledLocally && s.closeForShutdownErr == nil &&
+		s.currentFrame != nil && s.readPosInFrame < len(s.currentFrame) &&
+		(s.readPosInFrame+1 < len(s.currentFrame) || !s.currentFrameIsLast) {
+		b = s.currentFrame[s.readPosInFrame]
+		s.readPosInFrame++
+		queuedStreamWindowUpdate, queuedConnWindowUpdate = s.flowController.AddBytesRead(1)
+	} else {
+		var buf [1]byte
+		var n int
+		queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err = s.readImpl(buf[:])
+		if n > 0 {
+			b = buf[0]
+		}
+		completed = s.isNewlyCompleted()
+	}
+	s.mutex.Unlock()
+
+	if completed {
+		s.sender.onStreamCompleted(s.streamID)
+	}
+	if queuedStreamWindowUpdate {
+		s.sender.onHasStreamControlFrame(s.streamID, s)
+	}
+	if queuedConnWindowUpdate {
+		s.sender.onHasConnectionData()
+	}
+	return b, err
+}
+
 func (s *receiveStream) isNewlyCompleted() bool {
 	if s.completed {
 		return false

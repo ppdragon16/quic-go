@@ -3,6 +3,7 @@ package http3
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 
@@ -122,4 +123,23 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
 		s.closeReceive(err)
 	}
 	return n, err
+}
+
+func (s *stateTrackingStream) ReadByte() (byte, error) {
+	var b byte
+	var err error
+	if br, ok := s.Stream.(io.ByteReader); ok {
+		b, err = br.ReadByte()
+	} else {
+		var buf [1]byte
+		var n int
+		n, err = s.Stream.Read(buf[:])
+		if n > 0 {
+			b = buf[0]
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		s.closeReceive(err)
+	}
+	return b, err
 }

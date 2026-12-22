@@ -92,12 +92,30 @@ var (
 		"X-Frame-Options":             "x-frame-options",
 		"X-Request-Id":                "x-request-id",
 	}
+	commonCanonicalHeader map[string]string
 )
 
 func init() {
 	for i := range statusCodeStrings {
 		statusCodeStrings[i] = strconv.Itoa(100 + i)
 	}
+	commonCanonicalHeader = make(map[string]string, len(commonLowerHeader))
+	for canon, lower := range commonLowerHeader {
+		commonCanonicalHeader[lower] = canon
+	}
+}
+
+func isLowerHeaderName(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+		if c >= 0x80 {
+			return strings.ToLower(s) == s
+		}
+	}
+	return true
 }
 
 func formatStatusCode(status int) string {
@@ -217,7 +235,7 @@ func parseHeaders(headers []qpack.HeaderField, isRequest bool) (header, error) {
 }
 
 func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit int) (header, error) {
-	hdr := header{Headers: make(http.Header)}
+	hdr := header{Headers: make(http.Header, 8)}
 	var readFirstRegularHeader, readContentLength bool
 	var seenPseudo uint8
 	var contentLengthStr string
@@ -234,7 +252,7 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 			return header{}, errHeaderTooLarge
 		}
 		// field names need to be lowercase, see section 4.2 of RFC 9114
-		if strings.ToLower(h.Name) != h.Name {
+		if !isLowerHeaderName(h.Name) {
 			return header{}, fmt.Errorf("header field is not lower-case: %s", h.Name)
 		}
 		if !httpguts.ValidHeaderFieldValue(h.Value) {
@@ -304,7 +322,11 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
 				}
 			default:
-				hdr.Headers.Add(h.Name, h.Value)
+				if canon, ok := commonCanonicalHeader[h.Name]; ok {
+					hdr.Headers[canon] = append(hdr.Headers[canon], h.Value)
+				} else {
+					hdr.Headers.Add(h.Name, h.Value)
+				}
 			}
 		}
 	}
