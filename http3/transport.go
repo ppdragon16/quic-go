@@ -261,12 +261,6 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 // connection, or ok=false if req.Body may have been partially read/closed by
 // the failed attempt or the request method is not idempotent.
 func prepareRetryRequest(req *http.Request) (*http.Request, bool) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return req, true
-	}
-	if req.GetBody == nil {
-		return nil, false
-	}
 	switch req.Method {
 	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 	default:
@@ -275,6 +269,12 @@ func prepareRetryRequest(req *http.Request) (*http.Request, bool) {
 				return nil, false
 			}
 		}
+	}
+	if req.Body == nil || req.Body == http.NoBody {
+		return req, true
+	}
+	if req.GetBody == nil {
+		return nil, false
 	}
 	body, err := req.GetBody()
 	if err != nil {

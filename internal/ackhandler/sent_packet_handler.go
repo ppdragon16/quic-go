@@ -781,7 +781,7 @@ func (h *sentPacketHandler) detectLostPackets(now time.Time, encLevel protocol.E
 						})
 					}
 				}
-				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
+				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && p.ecn != protocol.ECNNon {
 					h.ecnTracker.LostPacket(pPN)
 				}
 			}

@@ -153,6 +153,18 @@ func TestTransportDoesNotRetryNonReplayableBodyOnTimeout(t *testing.T) {
 	_, err = tr.RoundTrip(reqPost)
 	require.ErrorIs(t, err, timeoutErr)
 	require.Equal(t, 1, dialCount)
+
+	// Bodyless non-idempotent POST without Idempotency-Key must also NOT be retried.
+	reqPostNoBody := mustNewRequest(http.MethodPost, "https://quic-go.net/charge", nil)
+	_, ok := prepareRetryRequest(reqPostNoBody)
+	require.False(t, ok)
+
+	// Bodyless POST WITH Idempotency-Key is safe to retry.
+	reqPostIdem := mustNewRequest(http.MethodPost, "https://quic-go.net/charge", nil)
+	reqPostIdem.Header.Set("Idempotency-Key", "abc-123")
+	retryReq, ok := prepareRetryRequest(reqPostIdem)
+	require.True(t, ok)
+	require.Equal(t, reqPostIdem, retryReq)
 }
 
 func TestParseHeadersRejectsEmptyContentLength(t *testing.T) {

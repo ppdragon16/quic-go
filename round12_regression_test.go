@@ -57,11 +57,12 @@ type round12ConnWindowSender struct {
 	completed   int
 }
 
-func (s *round12ConnWindowSender) onHasConnectionData()                                                { s.hasConnData++ }
-func (s *round12ConnWindowSender) onHasStreamData(protocol.StreamID, sendStreamI)                      {}
-func (s *round12ConnWindowSender) onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter) {}
-func (s *round12ConnWindowSender) onStreamCompleted(protocol.StreamID)                                 { s.completed++ }
-func (s *round12ConnWindowSender) updateStreamPriority(protocol.StreamID)                              {}
+func (s *round12ConnWindowSender) onHasConnectionData()                           { s.hasConnData++ }
+func (s *round12ConnWindowSender) onHasStreamData(protocol.StreamID, sendStreamI) {}
+func (s *round12ConnWindowSender) onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter) {
+}
+func (s *round12ConnWindowSender) onStreamCompleted(protocol.StreamID)    { s.completed++ }
+func (s *round12ConnWindowSender) updateStreamPriority(protocol.StreamID) {}
 
 func TestReceiveStreamAbandonTriggersConnectionWindowUpdate(t *testing.T) {
 	connFC := flowcontrol.NewConnectionFlowController(1000, 1000, nil, &utils.RTTStats{}, utils.DefaultLogger)
@@ -125,6 +126,30 @@ func TestHandleNewTokenFrameIgnoresOversizedToken(t *testing.T) {
 	tok := store.Pop("example.com")
 	require.NotNil(t, tok)
 	require.Len(t, tok.data, maxInitialTokenLen)
+}
+
+func TestMaybeGetCryptoPacketDoesNotConsumeAckWhenHeaderExceedsMaxSize(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveClient)
+	sealer := newMockShortHeaderSealer(mockCtrl)
+
+	tp.packer.SetToken(make([]byte, 1450))
+	tp.sealingManager.EXPECT().GetInitialSealer().Return(sealer, nil).AnyTimes()
+	tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+	tp.sealingManager.EXPECT().Get0RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+
+	// GetAckFrame must NOT be called (which would clear hasNewAck) when the
+	// Initial header+token alone cannot fit in maxSize.
+	tp.ackFramer.EXPECT().GetAckFrame(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	pkt, err := tp.packer.PackCoalescedPacket(true, 1200, time.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Nil(t, pkt)
+
+	pkt, err = tp.packer.PackCoalescedPacket(false, 1200, time.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Nil(t, pkt)
 }
 
 var _ ackhandler.Frame

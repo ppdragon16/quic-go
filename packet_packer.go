@@ -15,6 +15,7 @@ import (
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/qerr"
 	"github.com/daeuniverse/quic-go/internal/wire"
+	"github.com/daeuniverse/quic-go/quicvarint"
 )
 
 var errNothingToPack = errors.New("nothing to pack")
@@ -679,6 +680,19 @@ func (p *packetPacker) appendPacket(
 	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
 }
 
+// minLongHeaderPacketLength returns a lower bound on the unencrypted length
+// (header + minimum payload/padding, excluding AEAD overhead) of a long-header
+// packet at encLevel, without peeking packet numbers or consuming queued ACKs.
+func (p *packetPacker) minLongHeaderPacketLength(encLevel protocol.EncryptionLevel) protocol.ByteCount {
+	// 1B type + 4B version + 1B dstCIDLen + dstCID + 1B srcCIDLen + srcCID + 2B length
+	// plus at least 4 bytes for (packet number + payload/padding).
+	l := protocol.ByteCount(1 + 4 + 1 + p.getDestConnID().Len() + 1 + p.srcConnID.Len() + 2 + 4)
+	if encLevel == protocol.EncryptionInitial {
+		l += protocol.ByteCount(quicvarint.Len(uint64(len(p.token))) + len(p.token))
+	}
+	return l
+}
+
 func (p *packetPacker) maybeGetCryptoPacket(
 	maxPacketSize protocol.ByteCount,
 	encLevel protocol.EncryptionLevel,
@@ -686,6 +700,9 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	onlyAck, ackAllowed bool,
 	v protocol.Version,
 ) (*wire.ExtendedHeader, payload) {
+	if p.minLongHeaderPacketLength(encLevel) > maxPacketSize {
+		return nil, payload{}
+	}
 	if onlyAck {
 		if ack := p.acks.GetAckFrame(encLevel, now, true); ack != nil {
 			hdr := p.getLongHeader(encLevel, v)
