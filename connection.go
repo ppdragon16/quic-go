@@ -448,7 +448,7 @@ var newClientConnection = func(
 		s.tokenStoreKey = conn.RemoteAddr().String()
 	}
 	if s.config.TokenStore != nil {
-		if token := s.config.TokenStore.Pop(s.tokenStoreKey); token != nil {
+		if token := s.config.TokenStore.Pop(s.tokenStoreKey); token != nil && len(token.data) <= maxInitialTokenLen {
 			s.packer.SetToken(token.data)
 		}
 	}
@@ -1227,6 +1227,11 @@ func (s *connection) handleRetryPacket(hdr *wire.Header, data []byte, rcvTime ti
 		return false
 	}
 
+	if len(hdr.Token) > maxInitialTokenLen {
+		s.logger.Debugf("Ignoring Retry, since the token is too long (%d bytes).", len(hdr.Token))
+		return false
+	}
+
 	tag := handshake.GetRetryIntegrityTag(data[:len(data)-16], destConnID, hdr.Version)
 	if !bytes.Equal(data[len(data)-16:], tag[:]) {
 		if s.tracer != nil && s.tracer.DroppedPacket != nil {
@@ -1715,7 +1720,7 @@ func (s *connection) handleNewTokenFrame(frame *wire.NewTokenFrame) error {
 			ErrorMessage: "received NEW_TOKEN frame from the client",
 		}
 	}
-	if s.config.TokenStore != nil {
+	if s.config.TokenStore != nil && len(frame.Token) <= maxInitialTokenLen {
 		s.config.TokenStore.Put(s.tokenStoreKey, &ClientToken{data: frame.Token})
 	}
 	return nil
@@ -2662,9 +2667,9 @@ func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 	f.DataLenPresent = true
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
-	maxDataLen := min(
-		f.MaxDataLen(params.MaxDatagramFrameSize, s.version),
-		protocol.ByteCount(s.maxPayloadSizeEstimate.Load()),
+	maxDataLen := f.MaxDataLen(
+		min(params.MaxDatagramFrameSize, protocol.ByteCount(s.maxPayloadSizeEstimate.Load())),
+		s.version,
 	)
 	totalLen := len(prefix) + len(p)
 	if protocol.ByteCount(totalLen) > maxDataLen {
@@ -2706,11 +2711,21 @@ func (s *connection) NextConnection(ctx context.Context) (Connection, error) {
 	return s, nil
 }
 
+// maxInitialTokenLen bounds the Retry / NEW_TOKEN token length accepted by a
+// client so that an Initial packet carrying the token always leaves room for
+// headers, AEAD overhead, and CRYPTO/ACK/CONNECTION_CLOSE frames inside the
+// 1200-byte minimum Initial datagram.
+const maxInitialTokenLen = 1024
+
 // estimateMaxPayloadSize estimates the maximum payload size for short header packets.
 // It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
+// connection ID and packet number lengths), and the size of the encryption tag.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+	const overhead = 1 /* type byte */ + 20 /* maximum connection ID length */ + 4 /* maximum packet number length */ + 16 /* tag size */
+	if mtu <= overhead {
+		return 0
+	}
+	return mtu - overhead
 }
 
 func (s *connection) SetCongestionControl(cc congestion.CongestionControl) {

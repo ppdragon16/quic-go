@@ -223,6 +223,7 @@ func (a *updatableAEAD) open(dst, src []byte, rcvTime time.Time, pn protocol.Pac
 			a.tracer.UpdatedKey(a.keyPhase, true)
 		}
 		a.firstRcvdWithCurrentKey = pn
+		a.numRcvdWithCurrentKey = 1
 		return dec, err
 	}
 	dec, err := a.rcvAEAD.OpenPN(dst, uint64(pn), src, ad)
@@ -261,7 +262,7 @@ func (a *updatableAEAD) SetLargestAcked(pn protocol.PacketNumber) error {
 			ErrorMessage: fmt.Sprintf("received ACK for key phase %d, but peer didn't update keys", a.keyPhase),
 		}
 	}
-	a.largestAcked = pn
+	a.largestAcked = max(a.largestAcked, pn)
 	return nil
 }
 

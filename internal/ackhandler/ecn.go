@@ -163,8 +163,12 @@ func (e *ecnTracker) HandleNewlyAcked(packets []*packet, ect0, ect1, ecnce int64
 	// Count ECT0 and ECT1 marks that we used when sending the packets that are now being acknowledged.
 	var ackedECT0, ackedECT1 int64
 	for _, p := range packets {
+		marking := p.ecn
+		if marking == protocol.ECNUnsupported {
+			marking = e.ecnMarking(p.PacketNumber)
+		}
 		//nolint:exhaustive // We only ever send ECT(0) and ECT(1).
-		switch e.ecnMarking(p.PacketNumber) {
+		switch marking {
 		case protocol.ECT0:
 			ackedECT0++
 		case protocol.ECT1:
@@ -241,7 +245,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []*packet, ect0, ect1, ecnce int64
 	if e.state == ecnStateTesting || e.state == ecnStateUnknown {
 		var ackedTestingPacket bool
 		for _, p := range packets {
-			if e.isTestingPacket(p.PacketNumber) {
+			if p.ecn != protocol.ECNNon && e.isTestingPacket(p.PacketNumber) {
 				ackedTestingPacket = true
 				break
 			}

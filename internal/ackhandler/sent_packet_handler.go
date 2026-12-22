@@ -335,6 +335,7 @@ func (h *sentPacketHandler) SentPacket(
 	p.PacketNumber = pn
 	p.EncryptionLevel = encLevel
 	p.Length = size
+	p.ecn = ecn
 	p.LargestAcked = largestAcked
 	p.StreamFrames = streamFrames
 	p.Frames = frames

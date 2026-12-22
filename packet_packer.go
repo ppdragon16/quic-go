@@ -295,6 +295,20 @@ func (p *packetPacker) packConnectionClose(
 	}
 	buffer := getPacketBuffer()
 	limit := min(maxPacketSize, protocol.ByteCount(buffer.Cap()))
+	recomputeSize := func() protocol.ByteCount {
+		var total protocol.ByteCount
+		for i, encLevel := range encLevels {
+			if sealers[i] == nil {
+				continue
+			}
+			if encLevel == protocol.Encryption1RTT {
+				total += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, payloads[i]) + protocol.ByteCount(sealers[i].Overhead())
+			} else {
+				total += p.longHeaderPacketLength(hdrs[i], payloads[i], v) + protocol.ByteCount(sealers[i].Overhead())
+			}
+		}
+		return total
+	}
 	// Truncate the reason phrase (RFC 9000 §10.2.3) if the coalesced close
 	// packets exceed the packet buffer or maxPacketSize.
 	for size > limit && len(reason) > 0 {
@@ -318,21 +332,39 @@ func (p *packetPacker) packConnectionClose(
 			}
 			reason = reason[:cut]
 		}
-		size = 0
-		for i, encLevel := range encLevels {
-			if sealers[i] == nil {
-				continue
-			}
-			if len(ccfs[i].ReasonPhrase) > 0 {
+		for i := range encLevels {
+			if sealers[i] != nil && len(ccfs[i].ReasonPhrase) > 0 {
 				ccfs[i].ReasonPhrase = reason
 				payloads[i].length = ccfs[i].Length(v)
 			}
-			if encLevel == protocol.Encryption1RTT {
-				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, payloads[i]) + protocol.ByteCount(sealers[i].Overhead())
-			} else {
-				size += p.longHeaderPacketLength(hdrs[i], payloads[i], v) + protocol.ByteCount(sealers[i].Overhead())
-			}
 		}
+		size = recomputeSize()
+	}
+	// If the coalesced close packets still exceed limit (e.g. an oversized
+	// Initial token), strip the Initial token first, then drop lower-priority
+	// encryption levels so packing never overflows the packet buffer.
+	if size > limit && sealers[0] != nil && len(hdrs[0].Token) > 0 {
+		hdrs[0].Token = nil
+		size = recomputeSize()
+	}
+	if size > limit {
+		// Drop lower-priority encryption levels (Initial, 0-RTT, Handshake) in
+		// order, preserving the highest available encryption level.
+		for _, dropIdx := range [3]int{0, 2, 1} {
+			if size <= limit {
+				break
+			}
+			if sealers[dropIdx] == nil {
+				continue
+			}
+			sealers[dropIdx] = nil
+			numLongHdrPackets--
+			size = recomputeSize()
+		}
+	}
+	if size == 0 || size > limit {
+		buffer.Release()
+		return nil, fmt.Errorf("PacketPacker BUG: connection close packet too large (%d bytes, limit %d bytes)", size, limit)
 	}
 	packet := &coalescedPacket{
 		buffer:         buffer,
@@ -656,10 +688,15 @@ func (p *packetPacker) maybeGetCryptoPacket(
 ) (*wire.ExtendedHeader, payload) {
 	if onlyAck {
 		if ack := p.acks.GetAckFrame(encLevel, now, true); ack != nil {
-			return p.getLongHeader(encLevel, v), payload{
+			hdr := p.getLongHeader(encLevel, v)
+			pl := payload{
 				ack:    ack,
 				length: ack.Length(v),
 			}
+			if p.longHeaderPacketLength(hdr, pl, v) > maxPacketSize {
+				return nil, payload{}
+			}
+			return hdr, pl
 		}
 		return nil, payload{}
 	}
@@ -694,16 +731,26 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		return nil, payload{}
 	}
 
+	hdr := p.getLongHeader(encLevel, v)
+	hdrLen := hdr.GetLength(v)
+	minPayload := max(protocol.ByteCount(1), 4-protocol.ByteCount(hdr.PacketNumberLen))
+	if hdrLen+minPayload > maxPacketSize {
+		return nil, payload{}
+	}
+
+	origMaxPacketSize := maxPacketSize
+	maxPacketSize -= hdrLen
 	var pl payload
 	if ack != nil {
-		pl.ack = ack
-		pl.length = ack.Length(v)
-		maxPacketSize -= pl.length
+		ackLen := ack.Length(v)
+		if ackLen <= maxPacketSize {
+			pl.ack = ack
+			pl.length = ackLen
+			maxPacketSize -= ackLen
+		}
 	}
-	hdr := p.getLongHeader(encLevel, v)
-	maxPacketSize -= hdr.GetLength(v)
 	if hasRetransmission {
-		for {
+		for maxPacketSize > 0 {
 			var f ackhandler.Frame
 			//nolint:exhaustive // 0-RTT packets can't contain any retransmissions
 			switch encLevel {
@@ -723,7 +770,7 @@ func (p *packetPacker) maybeGetCryptoPacket(
 			maxPacketSize -= frameLen
 		}
 	} else {
-		for hasCryptoData() {
+		for maxPacketSize > 0 && hasCryptoData() {
 			cf := popCryptoFrame(maxPacketSize)
 			if cf == nil {
 				break
@@ -732,6 +779,9 @@ func (p *packetPacker) maybeGetCryptoPacket(
 			pl.length += cf.Length(v)
 			maxPacketSize -= cf.Length(v)
 		}
+	}
+	if pl.length == 0 || p.longHeaderPacketLength(hdr, pl, v) > origMaxPacketSize {
+		return nil, payload{}
 	}
 	return hdr, pl
 }
@@ -1030,6 +1080,14 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *packetBuffer, header *wire
 	header.Length = pnLen + protocol.ByteCount(sealer.Overhead()) + pl.length + paddingLen
 
 	startLen := len(buffer.Data)
+	expectedSize := header.GetLength(v) + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
+	if protocol.ByteCount(startLen)+expectedSize > protocol.ByteCount(buffer.Cap()) {
+		if pl.datagram != nil {
+			wire.PutDatagramFrame(pl.datagram)
+			pl.datagram = nil
+		}
+		return nil, fmt.Errorf("PacketPacker BUG: long header packet too large (%d bytes, buffer cap %d bytes)", protocol.ByteCount(startLen)+expectedSize, buffer.Cap())
+	}
 	raw := buffer.Data[startLen:]
 	raw, err := header.Append(raw, v)
 	if err != nil {
@@ -1041,8 +1099,11 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *packetBuffer, header *wire
 	if err != nil {
 		return nil, err
 	}
+	if protocol.ByteCount(startLen+len(raw)+sealer.Overhead()) > buffer.Cap() {
+		return nil, fmt.Errorf("PacketPacker BUG: long header packet too large (%d bytes, buffer cap %d bytes)", startLen+len(raw)+sealer.Overhead(), buffer.Cap())
+	}
 	raw = p.encryptPacket(raw, sealer, header.PacketNumber, payloadOffset, pnLen)
-	buffer.Data = buffer.Data[:len(buffer.Data)+len(raw)]
+	buffer.Data = buffer.Data[:startLen+len(raw)]
 
 	if pn := p.pnManager.PopPacketNumber(encLevel); pn != header.PacketNumber {
 		return nil, fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", pn, header.PacketNumber)
@@ -1092,8 +1153,11 @@ func (p *packetPacker) appendShortHeaderPacket(
 			return shortHeaderPacket{}, fmt.Errorf("PacketPacker BUG: packet too large (%d bytes, allowed %d bytes)", size, maxPacketSize)
 		}
 	}
+	if protocol.ByteCount(startLen+len(raw)+sealer.Overhead()) > buffer.Cap() {
+		return shortHeaderPacket{}, fmt.Errorf("PacketPacker BUG: packet too large (%d bytes, buffer cap %d bytes)", startLen+len(raw)+sealer.Overhead(), buffer.Cap())
+	}
 	raw = p.encryptPacket(raw, sealer, pn, payloadOffset, protocol.ByteCount(pnLen))
-	buffer.Data = buffer.Data[:len(buffer.Data)+len(raw)]
+	buffer.Data = buffer.Data[:startLen+len(raw)]
 
 	if newPN := p.pnManager.PopPacketNumber(protocol.Encryption1RTT); newPN != pn {
 		return shortHeaderPacket{}, fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", pn, newPN)

@@ -264,17 +264,31 @@ func (s *receiveStream) dequeueNextFrame() {
 	s.readPosInFrame = 0
 }
 
+func (s *receiveStream) abandonFlowControl() bool {
+	if fc, ok := s.flowController.(interface{ AbandonAndCheckConn() bool }); ok {
+		return fc.AbandonAndCheckConn()
+	}
+	s.flowController.Abandon()
+	return false
+}
+
 func (s *receiveStream) CancelRead(errorCode StreamErrorCode) {
 	s.mutex.Lock()
 	queuedNewControlFrame := s.cancelReadImpl(errorCode)
 	completed := s.isNewlyCompleted()
 	s.mutex.Unlock()
 
+	var hasConnWindowUpdate bool
+	if completed {
+		hasConnWindowUpdate = s.abandonFlowControl()
+	}
 	if queuedNewControlFrame {
 		s.sender.onHasStreamControlFrame(s.streamID, s)
 	}
+	if hasConnWindowUpdate {
+		s.sender.onHasConnectionData()
+	}
 	if completed {
-		s.flowController.Abandon()
 		s.sender.onStreamCompleted(s.streamID)
 	}
 }
@@ -305,7 +319,9 @@ func (s *receiveStream) handleStreamFrame(frame *wire.StreamFrame, now time.Time
 	s.mutex.Unlock()
 
 	if completed {
-		s.flowController.Abandon()
+		if s.abandonFlowControl() {
+			s.sender.onHasConnectionData()
+		}
 		s.sender.onStreamCompleted(s.streamID)
 	}
 	return err
@@ -337,39 +353,42 @@ func (s *receiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now time.
 
 func (s *receiveStream) handleResetStreamFrame(frame *wire.ResetStreamFrame, now time.Time) error {
 	s.mutex.Lock()
-	err := s.handleResetStreamFrameImpl(frame, now)
+	hasConnWindowUpdate, err := s.handleResetStreamFrameImpl(frame, now)
 	s.releaseBufferedFrames()
 	completed := s.isNewlyCompleted()
 	s.mutex.Unlock()
 
+	if hasConnWindowUpdate {
+		s.sender.onHasConnectionData()
+	}
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
 	}
 	return err
 }
 
-func (s *receiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame, now time.Time) error {
+func (s *receiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame, now time.Time) (bool, error) {
 	if s.closeForShutdownErr != nil {
-		return nil
+		return false, nil
 	}
 	if err := s.flowController.UpdateHighestReceived(frame.FinalSize, true, now); err != nil {
-		return err
+		return false, err
 	}
 	s.finalOffset = frame.FinalSize
 
 	// ignore duplicate RESET_STREAM frames for this stream (after checking their final offset)
 	if s.cancelledRemotely {
-		return nil
+		return false, nil
 	}
-	s.flowController.Abandon()
+	hasConnWindowUpdate := s.abandonFlowControl()
 	// don't save the error if the RESET_STREAM frames was received after CancelRead was called
 	if s.cancelledLocally {
-		return nil
+		return hasConnWindowUpdate, nil
 	}
 	s.cancelledRemotely = true
 	s.cancelErr = &StreamError{StreamID: s.streamID, ErrorCode: frame.ErrorCode, Remote: true}
 	s.signalRead()
-	return nil
+	return hasConnWindowUpdate, nil
 }
 
 func (s *receiveStream) getControlFrame(now time.Time) (_ ackhandler.Frame, ok, hasMore bool) {

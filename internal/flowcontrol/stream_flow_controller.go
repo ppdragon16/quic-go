@@ -108,13 +108,20 @@ func (c *streamFlowController) AddBytesRead(n protocol.ByteCount) (hasStreamWind
 }
 
 func (c *streamFlowController) Abandon() {
+	_ = c.AbandonAndCheckConn()
+}
+
+// AbandonAndCheckConn accounts for all remaining unread bytes on the stream
+// and reports whether the connection-level receive window should be updated.
+func (c *streamFlowController) AbandonAndCheckConn() bool {
 	c.mutex.Lock()
 	unread := c.highestReceived - c.bytesRead
 	c.bytesRead = c.highestReceived
 	c.mutex.Unlock()
 	if unread > 0 {
-		c.connection.AddBytesRead(unread)
+		return c.connection.AddBytesRead(unread)
 	}
+	return false
 }
 
 func (c *streamFlowController) AddBytesSent(n protocol.ByteCount) {

@@ -309,7 +309,7 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 		}
 	}
 	hdr.ContentLength = -1
-	if len(contentLengthStr) > 0 {
+	if readContentLength {
 		// use ParseUint instead of ParseInt, so that parsing fails on negative values
 		cl, err := strconv.ParseUint(contentLengthStr, 10, 63)
 		if err != nil {
@@ -421,7 +421,7 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 	} else {
 		u, err = url.ParseRequestURI(hdr.Path)
 		if err != nil {
-			return nil, fmt.Errorf("invalid content length: %w", err)
+			return nil, fmt.Errorf("invalid request URI: %w", err)
 		}
 		requestURI = hdr.Path
 	}

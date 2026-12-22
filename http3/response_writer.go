@@ -81,6 +81,8 @@ type responseWriter struct {
 	headerWritten  bool  // set once the response header has been serialized to the stream
 	isHead         bool
 	trailerWritten bool // set once the response trailers has been serialized to the stream
+	writeBroken    bool // set after a partial frame write error to prevent corrupting HTTP/3 framing
+	writeErr       error
 
 	hijacked bool // set on HTTPStream is called
 
@@ -184,6 +186,10 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
+	if w.writeBroken {
+		return 0, w.writeErr
+	}
+
 	if !w.headerWritten {
 		// Buffer small responses.
 		// This allows us to automatically set the Content-Length field.
@@ -196,6 +202,9 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *responseWriter) doWrite(p []byte) (int, error) {
+	if w.writeBroken {
+		return 0, w.writeErr
+	}
 	l := uint64(len(w.smallResponseBuf) + len(p))
 	if !w.headerWritten {
 		w.sniffContentType(w.smallResponseBuf)
@@ -206,8 +215,14 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 			return 0, maybeReplaceError(err)
 		}
 		if l == 0 {
-			if _, err := w.str.writeUnframed(pb.outBuf); err != nil {
-				return 0, maybeReplaceError(err)
+			written, err := w.str.writeUnframed(pb.outBuf)
+			if err != nil {
+				rerr := maybeReplaceError(err)
+				if written > 0 {
+					w.writeBroken = true
+					w.writeErr = rerr
+				}
+				return 0, rerr
 			}
 			w.headerWritten = true
 			return 0, nil
@@ -236,16 +251,24 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 			w.smallResponseBuf = nil
 		}
 		if err != nil {
+			rerr := maybeReplaceError(err)
+			if written > 0 {
+				w.writeBroken = true
+				w.writeErr = rerr
+			}
 			writtenP := 0
 			if written > prefixLen {
 				writtenP = min(written-prefixLen, firstChunk)
 			}
-			return writtenP, maybeReplaceError(err)
+			return writtenP, rerr
 		}
 		if firstChunk < len(p) {
 			n2, err := w.str.writeUnframed(p[firstChunk:])
 			if err != nil {
-				return firstChunk + n2, maybeReplaceError(err)
+				rerr := maybeReplaceError(err)
+				w.writeBroken = true
+				w.writeErr = rerr
+				return firstChunk + n2, rerr
 			}
 			return firstChunk + n2, nil
 		}
@@ -266,27 +289,43 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 		copy(stackBuf[hdrLen:hdrLen+chunk], p[:chunk])
 		written, err := w.str.writeUnframed(stackBuf[:hdrLen+chunk])
 		if err != nil {
+			rerr := maybeReplaceError(err)
+			if written > 0 {
+				w.writeBroken = true
+				w.writeErr = rerr
+			}
 			writtenP := 0
 			if written > hdrLen {
 				writtenP = min(written-hdrLen, chunk)
 			}
-			return writtenP, maybeReplaceError(err)
+			return writtenP, rerr
 		}
 		if chunk < len(p) {
 			n2, err := w.str.writeUnframed(p[chunk:])
 			if err != nil {
-				return chunk + n2, maybeReplaceError(err)
+				rerr := maybeReplaceError(err)
+				w.writeBroken = true
+				w.writeErr = rerr
+				return chunk + n2, rerr
 			}
 			return chunk + n2, nil
 		}
 		return chunk, nil
 	}
-	if _, err := w.str.writeUnframed(w.buf); err != nil {
-		return 0, maybeReplaceError(err)
+	if written, err := w.str.writeUnframed(w.buf); err != nil {
+		rerr := maybeReplaceError(err)
+		if written > 0 {
+			w.writeBroken = true
+			w.writeErr = rerr
+		}
+		return 0, rerr
 	}
 	if len(w.smallResponseBuf) > 0 {
 		if _, err := w.str.writeUnframed(w.smallResponseBuf); err != nil {
-			return 0, maybeReplaceError(err)
+			rerr := maybeReplaceError(err)
+			w.writeBroken = true
+			w.writeErr = rerr
+			return 0, rerr
 		}
 		w.smallResponseBuf = nil
 	}
@@ -295,7 +334,10 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 		var err error
 		n, err = w.str.writeUnframed(p)
 		if err != nil {
-			return n, maybeReplaceError(err)
+			rerr := maybeReplaceError(err)
+			w.writeBroken = true
+			w.writeErr = rerr
+			return n, rerr
 		}
 	}
 	return n, nil
@@ -341,13 +383,20 @@ func (w *responseWriter) encodeHeader(pb *headerEncoderBuf, status int) error {
 }
 
 func (w *responseWriter) writeHeader(status int) error {
+	if w.writeBroken {
+		return w.writeErr
+	}
 	pb := getHeaderEncoderBuf()
 	defer putHeaderEncoderBuf(pb)
 
 	if err := w.encodeHeader(pb, status); err != nil {
 		return err
 	}
-	_, err := w.str.writeUnframed(pb.outBuf)
+	written, err := w.str.writeUnframed(pb.outBuf)
+	if err != nil && written > 0 {
+		w.writeBroken = true
+		w.writeErr = maybeReplaceError(err)
+	}
 	return err
 }
 
@@ -410,6 +459,9 @@ func (w *responseWriter) hasNonEmptyTrailers() bool {
 
 // writeTrailers will write trailers to the stream if there are any.
 func (w *responseWriter) writeTrailers() error {
+	if w.writeBroken {
+		return w.writeErr
+	}
 	// promote headers added via "Trailer:" convention as trailers, these can be added after
 	// streaming the status/headers have been written.
 	for k := range w.header {
@@ -443,7 +495,11 @@ func (w *responseWriter) writeTrailers() error {
 	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
 	buf = append(buf, pb.headerBuf.Bytes()...)
 	pb.outBuf = buf
-	_, err := w.str.writeUnframed(buf)
+	written, err := w.str.writeUnframed(buf)
+	if err != nil && written > 0 {
+		w.writeBroken = true
+		w.writeErr = maybeReplaceError(err)
+	}
 	w.trailerWritten = true
 	return err
 }

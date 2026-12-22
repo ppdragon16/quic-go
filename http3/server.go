@@ -342,11 +342,13 @@ func (s *Server) init() {
 }
 
 func (s *Server) decreaseConnCount() {
-	if s.connCount.Add(-1) == 0 && s.graceCtx.Err() != nil {
+	s.mutex.Lock()
+	if s.connCount.Add(-1) == 0 && s.closed {
 		s.connHandlingDoneOnce.Do(func() {
 			close(s.connHandlingDone)
 		})
 	}
+	s.mutex.Unlock()
 }
 
 // ServeQUICConn serves a single QUIC connection.
@@ -558,6 +560,12 @@ func (s *Server) addListener(l *QUICEarlyListener) error {
 func (s *Server) removeListener(l *QUICEarlyListener) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	if s.closed {
+		// Keep listeners registered until Close() closes them; Shutdown()
+		// cancels graceCtx first, causing serveListener to unwind before
+		// Close() runs.
+		return
+	}
 	delete(s.listeners, l)
 	s.generateAltSvcHeader()
 }
@@ -827,15 +835,22 @@ func (s *Server) Close() error {
 	}
 	s.closeCancel()
 
-	var err error
+	var listeners []*QUICEarlyListener
 	for ln := range s.listeners {
+		listeners = append(listeners, ln)
+		delete(s.listeners, ln)
+	}
+	s.generateAltSvcHeader()
+	done := s.connHandlingDone
+	wait := s.connCount.Load() > 0
+	s.mutex.Unlock()
+
+	var err error
+	for _, ln := range listeners {
 		if cerr := (*ln).Close(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}
-	done := s.connHandlingDone
-	wait := s.connCount.Load() > 0
-	s.mutex.Unlock()
 	if !wait {
 		return err
 	}
@@ -857,13 +872,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	s.graceCancel()
+	done := s.connHandlingDone
+	wait := s.connCount.Load() > 0
 	s.mutex.Unlock()
 
-	if s.connCount.Load() == 0 {
+	if !wait {
 		return s.Close()
 	}
 	select {
-	case <-s.connHandlingDone: // all connections were closed
+	case <-done: // all connections were closed
 		// When receiving a GOAWAY frame, HTTP/3 clients are expected to close the connection
 		// once all requests were successfully handled...
 		return s.Close()

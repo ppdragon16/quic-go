@@ -244,7 +244,9 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 			if isReused {
 				var nerr net.Error
 				if errors.As(err, &nerr) && nerr.Timeout() {
-					return t.RoundTripOpt(req, opt)
+					if retryReq, ok := prepareRetryRequest(req); ok {
+						return t.RoundTripOpt(retryReq, opt)
+					}
 				}
 			}
 			return nil, err
@@ -253,6 +255,34 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 	}
 	return rsp, nil
+}
+
+// prepareRetryRequest returns a request safe to replay on a freshly dialed
+// connection, or ok=false if req.Body may have been partially read/closed by
+// the failed attempt or the request method is not idempotent.
+func prepareRetryRequest(req *http.Request) (*http.Request, bool) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return req, true
+	}
+	if req.GetBody == nil {
+		return nil, false
+	}
+	switch req.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+	default:
+		if _, ok := req.Header["Idempotency-Key"]; !ok {
+			if _, ok := req.Header["X-Idempotency-Key"]; !ok {
+				return nil, false
+			}
+		}
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	reqCopy := *req
+	reqCopy.Body = body
+	return &reqCopy, true
 }
 
 // RoundTrip does a round trip.
