@@ -403,12 +403,12 @@ var _ = Describe("Response", func() {
 		Entry("upgrade", "upgrade"),
 	)
 
-	It("rejects the TE header field, unless it is set to trailers", func() {
+	It("rejects the TE header field in responses", func() {
 		headers := []qpack.HeaderField{
 			{Name: ":status", Value: "404"},
 			{Name: "te", Value: "trailers"},
 		}
-		Expect(updateResponseFromHeaders(&http.Response{}, headers)).To(Succeed())
+		Expect(updateResponseFromHeaders(&http.Response{}, headers)).To(MatchError("invalid TE header field value: \"trailers\""))
 		headers = []qpack.HeaderField{
 			{Name: ":status", Value: "404"},
 			{Name: "te", Value: "not-trailers"},

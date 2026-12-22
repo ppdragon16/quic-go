@@ -142,3 +142,37 @@ func TestDecodeTrailersClosesConnOnQPACKError(t *testing.T) {
 		t.Fatalf("closed with error code %v, want %v", got, ErrCodeQPACKDecompressionFailed)
 	}
 }
+
+func TestResponseHeaderValidationRejectsTETrailersAndBadStatus(t *testing.T) {
+	encFields := func(fields ...qpack.HeaderField) []byte {
+		var buf bytes.Buffer
+		enc := qpack.NewEncoder(&buf)
+		for _, f := range fields {
+			if err := enc.WriteField(f); err != nil {
+				t.Fatalf("WriteField: %v", err)
+			}
+		}
+		_ = enc.Close()
+		return buf.Bytes()
+	}
+
+	// RFC 9114 §4.2: TE: trailers is only permitted in requests, never responses.
+	dec := qpack.NewDecoder()
+	raw := encFields(
+		qpack.HeaderField{Name: ":status", Value: "200"},
+		qpack.HeaderField{Name: "te", Value: "trailers"},
+	)
+	if _, err := parseHeadersIncremental(dec.Decode(raw), false, 1024); err == nil {
+		t.Fatal("response with TE: trailers was accepted, want error")
+	}
+
+	// Malformed :status values must be rejected.
+	for _, bad := range []string{"-1", "+200", "0200", "99", "1000", "000"} {
+		rawBad := encFields(qpack.HeaderField{Name: ":status", Value: bad})
+		rsp := &http.Response{}
+		if err := updateResponseFromHeadersIncremental(rsp, dec.Decode(rawBad), 1024); err == nil {
+			t.Fatalf(":status %q was accepted, want error", bad)
+		}
+	}
+}
+

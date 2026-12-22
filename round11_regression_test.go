@@ -203,3 +203,14 @@ func TestSendConnMigrationUpdatesPacketInfoOOB(t *testing.T) {
 		t.Fatalf("cross-family SetRemoteAddr retained stale packetInfo: %+v", sc.remote.Load().info)
 	}
 }
+
+func TestLRUTokenStoreInvalidCapacitiesDoNotPanic(t *testing.T) {
+	for _, tc := range [][2]int{{0, 1}, {-1, 1}, {1, 0}, {1, -5}} {
+		store := NewLRUTokenStore(tc[0], tc[1])
+		store.Put("example.com", &ClientToken{})
+		if tok := store.Pop("example.com"); tok != nil {
+			t.Fatalf("store(%d, %d) returned %v, want nil", tc[0], tc[1], tok)
+		}
+	}
+}
+

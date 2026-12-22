@@ -177,7 +177,7 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 					return header{}, fmt.Errorf("invalid header field name: %q", h.Name)
 				}
 			}
-			if h.Name == "te" && h.Value != "trailers" {
+			if h.Name == "te" && (!isRequest || h.Value != "trailers") {
 				return header{}, fmt.Errorf("invalid TE header field value: %q", h.Value)
 			}
 			readFirstRegularHeader = true
@@ -357,10 +357,13 @@ func updateResponseFromHeadersIncremental(rsp *http.Response, decode qpack.Decod
 	processTrailers(rsp)
 	rsp.ContentLength = hdr.ContentLength
 
-	status, err := strconv.Atoi(hdr.Status)
-	if err != nil {
-		return fmt.Errorf("invalid status code: %w", err)
+	if len(hdr.Status) != 3 ||
+		hdr.Status[0] < '1' || hdr.Status[0] > '9' ||
+		hdr.Status[1] < '0' || hdr.Status[1] > '9' ||
+		hdr.Status[2] < '0' || hdr.Status[2] > '9' {
+		return fmt.Errorf("invalid status code: %q", hdr.Status)
 	}
+	status := int(hdr.Status[0]-'0')*100 + int(hdr.Status[1]-'0')*10 + int(hdr.Status[2]-'0')
 	rsp.StatusCode = status
 	rsp.Status = hdr.Status + " " + http.StatusText(status)
 	return nil

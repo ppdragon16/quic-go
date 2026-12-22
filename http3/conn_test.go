@@ -22,7 +22,6 @@ var _ = Describe("Connection", func() {
 	Context("control stream handling", func() {
 		It("parses the SETTINGS frame", func() {
 			qconn := mockquic.NewMockEarlyConnection(mockCtrl)
-			qconn.EXPECT().ReceiveDatagram(gomock.Any()).Return(nil, errors.New("no datagrams"))
 			conn := newConnection(
 				context.Background(),
 				qconn,

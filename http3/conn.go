@@ -199,9 +199,7 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 }
 
 func (c *connection) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	if c.idleTimer != nil {
-		c.idleTimer.Stop()
-	}
+	c.stopIdleTimer()
 	return c.Connection.CloseWithError(code, msg)
 }
 
@@ -297,7 +295,7 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 				Other:                 sf.Other,
 			}
 			close(c.receivedSettings)
-			if !sf.Datagram {
+			if !c.enableDatagrams || !sf.Datagram {
 				return
 			}
 			// If datagram support was enabled on our side as well as on the server side,

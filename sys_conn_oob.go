@@ -272,7 +272,9 @@ func parsePacketOOB(p *receivedPacket, oob []byte) error {
 		if hdr.Level == unix.IPPROTO_IP {
 			switch hdr.Type {
 			case msgTypeIPTOS:
-				p.ecn = protocol.ParseECNHeaderBits(body[0] & ecnMask)
+				if len(body) >= 1 {
+					p.ecn = protocol.ParseECNHeaderBits(body[0] & ecnMask)
+				}
 			case ipv4PKTINFO:
 				ip, ifIndex, ok := parseIPv4PktInfo(body)
 				if ok {
@@ -289,7 +291,11 @@ func parsePacketOOB(p *receivedPacket, oob []byte) error {
 		if hdr.Level == unix.IPPROTO_IPV6 {
 			switch hdr.Type {
 			case unix.IPV6_TCLASS:
-				p.ecn = protocol.ParseECNHeaderBits(body[0] & ecnMask)
+				if len(body) >= 4 {
+					p.ecn = protocol.ParseECNHeaderBits(uint8(binary.NativeEndian.Uint32(body)) & ecnMask)
+				} else if len(body) >= 1 {
+					p.ecn = protocol.ParseECNHeaderBits(body[0] & ecnMask)
+				}
 			case unix.IPV6_PKTINFO:
 				// struct in6_pktinfo {
 				// 	struct in6_addr ipi6_addr;    /* src/dst IPv6 address */
@@ -297,7 +303,7 @@ func parsePacketOOB(p *receivedPacket, oob []byte) error {
 				// };
 				if len(body) == 20 {
 					p.info.addr = netip.AddrFrom16(*(*[16]byte)(body[:16])).Unmap()
-					p.info.ifIndex = binary.LittleEndian.Uint32(body[16:])
+					p.info.ifIndex = binary.NativeEndian.Uint32(body[16:])
 				} else {
 					invalidCmsgOnceV6.Do(func() {
 						log.Printf("Received invalid IPv6 packet info control message: %+x. "+
@@ -579,11 +585,13 @@ func marshalSockaddrForSocket(buf []byte, addr *net.UDPAddr, isIPv4, isIPv6Sock 
 	}
 	var zoneID uint32
 	if addr.Zone != "" {
-		ifi, err := net.InterfaceByName(addr.Zone)
-		if err != nil {
+		if ifi, err := net.InterfaceByName(addr.Zone); err == nil {
+			zoneID = uint32(ifi.Index)
+		} else if idx, perr := strconv.ParseUint(addr.Zone, 10, 32); perr == nil {
+			zoneID = uint32(idx)
+		} else {
 			return 0, err
 		}
-		zoneID = uint32(ifi.Index)
 	}
 	// sockaddr_in6: family + port + flowinfo + addr + scope_id.
 	putSockaddrHeader(buf[0:2], 28, syscall.AF_INET6)

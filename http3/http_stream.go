@@ -85,6 +85,9 @@ func (s *stream) Read(b []byte) (int, error) {
 				if s.parsedTrailer {
 					return 0, errors.New("DATA frame received after trailers")
 				}
+				if f.Length == 0 {
+					continue
+				}
 				s.bytesRemainingInFrame = f.Length
 				break parseLoop
 			case *headersFrame:

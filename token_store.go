@@ -68,6 +68,9 @@ func NewLRUTokenStore(maxOrigins, tokensPerOrigin int) TokenStore {
 }
 
 func (s *lruTokenStore) Put(key string, token *ClientToken) {
+	if s.capacity <= 0 || s.singleOriginSize <= 0 {
+		return
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
