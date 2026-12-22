@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/quic-go"
@@ -274,9 +275,15 @@ func (r *cancelingReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+var bodyCopyBufPool = sync.Pool{
+	New: func() any { return new([bodyCopyBufferSize]byte) },
+}
+
 func (c *ClientConn) sendRequestBody(str Stream, body io.ReadCloser, contentLength int64) error {
 	defer body.Close()
-	buf := make([]byte, bodyCopyBufferSize)
+	bufPtr := bodyCopyBufPool.Get().(*[bodyCopyBufferSize]byte)
+	defer bodyCopyBufPool.Put(bufPtr)
+	buf := bufPtr[:]
 	sr := &cancelingReader{str: str, r: body}
 	if contentLength == -1 {
 		_, err := io.CopyBuffer(str, sr, buf)

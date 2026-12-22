@@ -70,14 +70,23 @@ func newReceiveStream(
 	sender streamSender,
 	flowController flowcontrol.StreamFlowController,
 ) *receiveStream {
-	return &receiveStream{
-		streamID:       streamID,
-		sender:         sender,
-		flowController: flowController,
-		frameQueue:     frameSorter2{gapCount: 1},
-		readChan:       make(chan struct{}, 1),
-		finalOffset:    protocol.MaxByteCount,
-	}
+	s := &receiveStream{}
+	initReceiveStream(s, streamID, sender, flowController)
+	return s
+}
+
+func initReceiveStream(
+	s *receiveStream,
+	streamID protocol.StreamID,
+	sender streamSender,
+	flowController flowcontrol.StreamFlowController,
+) {
+	s.streamID = streamID
+	s.sender = sender
+	s.flowController = flowController
+	s.frameQueue = frameSorter2{gapCount: 1}
+	s.readChan = make(chan struct{}, 1)
+	s.finalOffset = protocol.MaxByteCount
 }
 
 func (s *receiveStream) StreamID() protocol.StreamID {

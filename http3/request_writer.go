@@ -147,8 +147,9 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 
 			}
 
+			lowerK := lowerHeaderName(k)
 			for _, v := range vv {
-				f(k, v)
+				f(lowerK, v)
 			}
 		}
 		if shouldSendReqContentLength(req.Method, contentLength) {
@@ -167,7 +168,7 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 
 	// Write the headers.
 	enumerateHeaders(func(name, value string) {
-		name = strings.ToLower(name)
+		name = lowerHeaderName(name)
 		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)

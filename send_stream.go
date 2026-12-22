@@ -105,15 +105,24 @@ func newSendStream(
 	sender streamSender,
 	flowController flowcontrol.StreamFlowController,
 ) *sendStream {
-	s := &sendStream{
-		streamID:       streamID,
-		sender:         sender,
-		flowController: flowController,
-		writeChan:      make(chan struct{}, 1),
-	}
+	s := &sendStream{}
+	initSendStream(s, ctx, streamID, sender, flowController)
+	return s
+}
+
+func initSendStream(
+	s *sendStream,
+	ctx context.Context,
+	streamID protocol.StreamID,
+	sender streamSender,
+	flowController flowcontrol.StreamFlowController,
+) {
+	s.streamID = streamID
+	s.sender = sender
+	s.flowController = flowController
+	s.writeChan = make(chan struct{}, 1)
 	s.priorityState.Store(packStreamPriority(defaultUrgency, true, 0))
 	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
-	return s
 }
 
 func (s *sendStream) StreamID() protocol.StreamID {

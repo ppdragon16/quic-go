@@ -34,26 +34,60 @@ type streamSender interface {
 	onStreamCompleted(protocol.StreamID)
 }
 
-// Each of the both stream halves gets its own uniStreamSender.
-// This is necessary in order to keep track when both halves have been completed.
-type uniStreamSender struct {
-	streamSender
-	onStreamCompletedImpl       func()
-	onHasStreamControlFrameImpl func(protocol.StreamID, streamControlFrameGetter)
+// Zero-allocation streamSender adapters for the send and receive halves of a
+// bidirectional stream. Using pointer-receiver conversions (*bidiSendStreamSender)(s)
+// and (*bidiReceiveStreamSender)(s) avoids allocating wrapper structs and closures
+// per stream.
+type bidiSendStreamSender stream
+
+func (s *bidiSendStreamSender) onHasConnectionData() {
+	(*stream)(s).sender.onHasConnectionData()
+}
+func (s *bidiSendStreamSender) onHasStreamData(id protocol.StreamID, str sendStreamI) {
+	(*stream)(s).sender.onHasStreamData(id, str)
+}
+func (s *bidiSendStreamSender) updateStreamPriority(id protocol.StreamID) {
+	(*stream)(s).sender.updateStreamPriority(id)
+}
+func (s *bidiSendStreamSender) onHasStreamControlFrame(id protocol.StreamID, _ streamControlFrameGetter) {
+	st := (*stream)(s)
+	st.sender.onHasStreamControlFrame(id, st)
+}
+func (s *bidiSendStreamSender) onStreamCompleted(protocol.StreamID) {
+	st := (*stream)(s)
+	st.completedMutex.Lock()
+	st.sendStreamCompleted = true
+	st.checkIfCompleted()
+	st.completedMutex.Unlock()
 }
 
-func (s *uniStreamSender) onHasStreamData(id protocol.StreamID, str sendStreamI) {
-	s.streamSender.onHasStreamData(id, str)
+type bidiReceiveStreamSender stream
+
+func (s *bidiReceiveStreamSender) onHasConnectionData() {
+	(*stream)(s).sender.onHasConnectionData()
 }
-func (s *uniStreamSender) updateStreamPriority(id protocol.StreamID) {
-	s.streamSender.updateStreamPriority(id)
+func (s *bidiReceiveStreamSender) onHasStreamData(id protocol.StreamID, str sendStreamI) {
+	(*stream)(s).sender.onHasStreamData(id, str)
 }
-func (s *uniStreamSender) onStreamCompleted(protocol.StreamID) { s.onStreamCompletedImpl() }
-func (s *uniStreamSender) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
-	s.onHasStreamControlFrameImpl(id, str)
+func (s *bidiReceiveStreamSender) updateStreamPriority(id protocol.StreamID) {
+	(*stream)(s).sender.updateStreamPriority(id)
+}
+func (s *bidiReceiveStreamSender) onHasStreamControlFrame(id protocol.StreamID, _ streamControlFrameGetter) {
+	st := (*stream)(s)
+	st.sender.onHasStreamControlFrame(id, st)
+}
+func (s *bidiReceiveStreamSender) onStreamCompleted(protocol.StreamID) {
+	st := (*stream)(s)
+	st.completedMutex.Lock()
+	st.receiveStreamCompleted = true
+	st.checkIfCompleted()
+	st.completedMutex.Unlock()
 }
 
-var _ streamSender = &uniStreamSender{}
+var (
+	_ streamSender = (*bidiSendStreamSender)(nil)
+	_ streamSender = (*bidiReceiveStreamSender)(nil)
+)
 
 type streamI interface {
 	Stream
@@ -100,32 +134,8 @@ func newStream(
 	flowController flowcontrol.StreamFlowController,
 ) *stream {
 	s := &stream{sender: sender}
-	senderForSendStream := &uniStreamSender{
-		streamSender: sender,
-		onStreamCompletedImpl: func() {
-			s.completedMutex.Lock()
-			s.sendStreamCompleted = true
-			s.checkIfCompleted()
-			s.completedMutex.Unlock()
-		},
-		onHasStreamControlFrameImpl: func(id protocol.StreamID, str streamControlFrameGetter) {
-			sender.onHasStreamControlFrame(streamID, s)
-		},
-	}
-	s.sendStream = *newSendStream(ctx, streamID, senderForSendStream, flowController)
-	senderForReceiveStream := &uniStreamSender{
-		streamSender: sender,
-		onStreamCompletedImpl: func() {
-			s.completedMutex.Lock()
-			s.receiveStreamCompleted = true
-			s.checkIfCompleted()
-			s.completedMutex.Unlock()
-		},
-		onHasStreamControlFrameImpl: func(id protocol.StreamID, str streamControlFrameGetter) {
-			sender.onHasStreamControlFrame(streamID, s)
-		},
-	}
-	s.receiveStream = *newReceiveStream(streamID, senderForReceiveStream, flowController)
+	initSendStream(&s.sendStream, ctx, streamID, (*bidiSendStreamSender)(s), flowController)
+	initReceiveStream(&s.receiveStream, streamID, (*bidiReceiveStreamSender)(s), flowController)
 	return s
 }
 

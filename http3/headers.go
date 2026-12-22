@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -18,6 +20,116 @@ import (
 )
 
 const maxPooledDecodeBufSize = 64 << 10
+
+type cachedDateValue struct {
+	sec int64
+	str string
+}
+
+var (
+	cachedDate        atomic.Pointer[cachedDateValue]
+	statusCodeStrings [500]string
+	commonLowerHeader = map[string]string{
+		"Accept":                      "accept",
+		"Accept-Charset":              "accept-charset",
+		"Accept-Encoding":             "accept-encoding",
+		"Accept-Language":             "accept-language",
+		"Accept-Ranges":               "accept-ranges",
+		"Access-Control-Allow-Origin": "access-control-allow-origin",
+		"Age":                         "age",
+		"Allow":                       "allow",
+		"Alt-Svc":                     "alt-svc",
+		"Authorization":               "authorization",
+		"Cache-Control":               "cache-control",
+		"Content-Disposition":         "content-disposition",
+		"Content-Encoding":            "content-encoding",
+		"Content-Language":            "content-language",
+		"Content-Length":              "content-length",
+		"Content-Location":            "content-location",
+		"Content-Range":               "content-range",
+		"Content-Type":                "content-type",
+		"Cookie":                      "cookie",
+		"Date":                        "date",
+		"Etag":                        "etag",
+		"Expect":                      "expect",
+		"Expires":                     "expires",
+		"From":                        "from",
+		"Grpc-Encoding":               "grpc-encoding",
+		"Grpc-Message":                "grpc-message",
+		"Grpc-Status":                 "grpc-status",
+		"Grpc-Timeout":                "grpc-timeout",
+		"Host":                        "host",
+		"If-Match":                    "if-match",
+		"If-Modified-Since":           "if-modified-since",
+		"If-None-Match":               "if-none-match",
+		"If-Range":                    "if-range",
+		"If-Unmodified-Since":         "if-unmodified-since",
+		"Last-Modified":               "last-modified",
+		"Link":                        "link",
+		"Location":                    "location",
+		"Max-Forwards":                "max-forwards",
+		"Origin":                      "origin",
+		"Pragma":                      "pragma",
+		"Proxy-Authenticate":          "proxy-authenticate",
+		"Proxy-Authorization":         "proxy-authorization",
+		"Range":                       "range",
+		"Referer":                     "referer",
+		"Refresh":                     "refresh",
+		"Retry-After":                 "retry-after",
+		"Server":                      "server",
+		"Set-Cookie":                  "set-cookie",
+		"Strict-Transport-Security":   "strict-transport-security",
+		"Te":                          "te",
+		"Trailer":                     "trailer",
+		"User-Agent":                  "user-agent",
+		"Vary":                        "vary",
+		"Via":                         "via",
+		"Www-Authenticate":            "www-authenticate",
+		"X-Content-Type-Options":      "x-content-type-options",
+		"X-Forwarded-For":             "x-forwarded-for",
+		"X-Forwarded-Host":            "x-forwarded-host",
+		"X-Forwarded-Proto":           "x-forwarded-proto",
+		"X-Frame-Options":             "x-frame-options",
+		"X-Request-Id":                "x-request-id",
+	}
+)
+
+func init() {
+	for i := range statusCodeStrings {
+		statusCodeStrings[i] = strconv.Itoa(100 + i)
+	}
+}
+
+func formatStatusCode(status int) string {
+	if status >= 100 && status < 600 {
+		return statusCodeStrings[status-100]
+	}
+	return strconv.Itoa(status)
+}
+
+func currentHTTPDate() string {
+	now := time.Now()
+	sec := now.Unix()
+	if cur := cachedDate.Load(); cur != nil && cur.sec == sec {
+		return cur.str
+	}
+	s := now.UTC().Format(http.TimeFormat)
+	cachedDate.Store(&cachedDateValue{sec: sec, str: s})
+	return s
+}
+
+func lowerHeaderName(k string) string {
+	if lower, ok := commonLowerHeader[k]; ok {
+		return lower
+	}
+	// Avoid allocating if k is already lowercase ASCII (e.g. pseudo-headers or pre-lowercased keys).
+	for i := 0; i < len(k); i++ {
+		if k[i] >= 'A' && k[i] <= 'Z' {
+			return strings.ToLower(k)
+		}
+	}
+	return k
+}
 
 func getQPACKDecodeBuf(l uint64) ([]byte, bool) {
 	if l == 0 {

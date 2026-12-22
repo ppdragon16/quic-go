@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/quic-go/qpack"
 	"golang.org/x/net/http/httpguts"
 )
@@ -132,7 +133,7 @@ func (w *responseWriter) WriteHeader(status int) {
 	// This is what the standard library does.
 	// Can be disabled by setting the Date header to nil.
 	if _, ok := w.header["Date"]; !ok {
-		w.header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		w.header.Set("Date", currentHTTPDate())
 	}
 	// Content-Length checking
 	// use ParseUint instead of ParseInt, as negative values are invalid
@@ -195,21 +196,91 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *responseWriter) doWrite(p []byte) (int, error) {
+	l := uint64(len(w.smallResponseBuf) + len(p))
 	if !w.headerWritten {
 		w.sniffContentType(w.smallResponseBuf)
-		if err := w.writeHeader(w.status); err != nil {
+		pb := getHeaderEncoderBuf()
+		defer putHeaderEncoderBuf(pb)
+
+		if err := w.encodeHeader(pb, w.status); err != nil {
 			return 0, maybeReplaceError(err)
 		}
-		w.headerWritten = true
+		if l == 0 {
+			if _, err := w.str.writeUnframed(pb.outBuf); err != nil {
+				return 0, maybeReplaceError(err)
+			}
+			w.headerWritten = true
+			return 0, nil
+		}
+
+		// Coalesce HEADERS + DATA frame header + smallResponseBuf (+ first chunk of p)
+		// into a single writeUnframed call to avoid multiple lock acquisitions and
+		// tiny header buffer allocations on the response hot path.
+		hdrLen := len(pb.outBuf)
+		pb.outBuf = (&dataFrame{Length: l}).Append(pb.outBuf)
+		pb.outBuf = append(pb.outBuf, w.smallResponseBuf...)
+		prefixLen := len(pb.outBuf)
+
+		firstChunk := 0
+		if len(p) > 0 {
+			if space := max(protocol.MaxPacketBufferSize, maxSmallResponseSize) - prefixLen; space > 0 {
+				firstChunk = min(len(p), space)
+				pb.outBuf = append(pb.outBuf, p[:firstChunk]...)
+			}
+		}
+		written, err := w.str.writeUnframed(pb.outBuf)
+		if written >= hdrLen {
+			w.headerWritten = true
+		}
+		if written >= prefixLen {
+			w.smallResponseBuf = nil
+		}
+		if err != nil {
+			writtenP := 0
+			if written > prefixLen {
+				writtenP = min(written-prefixLen, firstChunk)
+			}
+			return writtenP, maybeReplaceError(err)
+		}
+		if firstChunk < len(p) {
+			n2, err := w.str.writeUnframed(p[firstChunk:])
+			if err != nil {
+				return firstChunk + n2, maybeReplaceError(err)
+			}
+			return firstChunk + n2, nil
+		}
+		return firstChunk, nil
 	}
 
-	l := uint64(len(w.smallResponseBuf) + len(p))
 	if l == 0 {
 		return 0, nil
 	}
 	df := &dataFrame{Length: l}
-	w.buf = w.buf[:0]
-	w.buf = df.Append(w.buf)
+	w.buf = df.Append(w.buf[:0])
+	hdrLen := len(w.buf)
+	if len(w.smallResponseBuf) == 0 && len(p) > 0 {
+		// Coalesce DATA frame header + first MTU chunk into a stack buffer.
+		var stackBuf [protocol.MaxPacketBufferSize]byte
+		chunk := min(len(p), len(stackBuf)-hdrLen)
+		copy(stackBuf[:hdrLen], w.buf)
+		copy(stackBuf[hdrLen:hdrLen+chunk], p[:chunk])
+		written, err := w.str.writeUnframed(stackBuf[:hdrLen+chunk])
+		if err != nil {
+			writtenP := 0
+			if written > hdrLen {
+				writtenP = min(written-hdrLen, chunk)
+			}
+			return writtenP, maybeReplaceError(err)
+		}
+		if chunk < len(p) {
+			n2, err := w.str.writeUnframed(p[chunk:])
+			if err != nil {
+				return chunk + n2, maybeReplaceError(err)
+			}
+			return chunk + n2, nil
+		}
+		return chunk, nil
+	}
 	if _, err := w.str.writeUnframed(w.buf); err != nil {
 		return 0, maybeReplaceError(err)
 	}
@@ -230,11 +301,8 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	return n, nil
 }
 
-func (w *responseWriter) writeHeader(status int) error {
-	pb := getHeaderEncoderBuf()
-	defer putHeaderEncoderBuf(pb)
-
-	if err := pb.enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
+func (w *responseWriter) encodeHeader(pb *headerEncoderBuf, status int) error {
+	if err := pb.enc.WriteField(qpack.HeaderField{Name: ":status", Value: formatStatusCode(status)}); err != nil {
 		return err
 	}
 
@@ -258,8 +326,9 @@ func (w *responseWriter) writeHeader(status int) error {
 		if strings.HasPrefix(k, http.TrailerPrefix) {
 			continue
 		}
+		lowerK := lowerHeaderName(k)
 		for index := range v {
-			if err := pb.enc.WriteField(qpack.HeaderField{Name: strings.ToLower(k), Value: v[index]}); err != nil {
+			if err := pb.enc.WriteField(qpack.HeaderField{Name: lowerK, Value: v[index]}); err != nil {
 				return err
 			}
 		}
@@ -268,8 +337,17 @@ func (w *responseWriter) writeHeader(status int) error {
 	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
 	buf = append(buf, pb.headerBuf.Bytes()...)
 	pb.outBuf = buf
+	return nil
+}
 
-	_, err := w.str.writeUnframed(buf)
+func (w *responseWriter) writeHeader(status int) error {
+	pb := getHeaderEncoderBuf()
+	defer putHeaderEncoderBuf(pb)
+
+	if err := w.encodeHeader(pb, status); err != nil {
+		return err
+	}
+	_, err := w.str.writeUnframed(pb.outBuf)
 	return err
 }
 
@@ -349,7 +427,7 @@ func (w *responseWriter) writeTrailers() error {
 	defer putHeaderEncoderBuf(pb)
 
 	for trailer := range w.trailers {
-		trailerName := strings.ToLower(strings.TrimPrefix(trailer, http.TrailerPrefix))
+		trailerName := lowerHeaderName(strings.TrimPrefix(trailer, http.TrailerPrefix))
 		if vals, ok := w.header[trailer]; ok {
 			for _, val := range vals {
 				if err := pb.enc.WriteField(qpack.HeaderField{Name: trailerName, Value: val}); err != nil {
