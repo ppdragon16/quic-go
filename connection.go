@@ -528,6 +528,8 @@ func (s *connection) abortAfterStartupFailure(startupErr error) error {
 
 // run the connection main loop
 func (s *connection) run() error {
+	quicConnectionStarted()
+	defer quicConnectionEnded()
 	var closeErr closeError
 	defer func() { s.ctxCancel(closeErr.err) }()
 

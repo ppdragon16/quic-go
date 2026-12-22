@@ -75,6 +75,7 @@ var ErrDatagramQueueFullTimeout = errors.New("datagram send queue full: timed ou
 // survives GC, avoids interface boxing, and preserves the exact max cap.
 var datagramBufPool *datagramBufPoolT
 var datagramBufPoolOnce sync.Once
+var datagramBufPoolReady atomic.Bool
 
 // getDatagramBufPool lazily initializes the receive-side datagram buffer pool
 // on first use instead of at package init, so processes that never receive a
@@ -82,6 +83,7 @@ var datagramBufPoolOnce sync.Once
 func getDatagramBufPool() *datagramBufPoolT {
 	datagramBufPoolOnce.Do(func() {
 		datagramBufPool = newDatagramBufPool()
+		datagramBufPoolReady.Store(true)
 	})
 	return datagramBufPool
 }
@@ -114,6 +116,10 @@ func (p *datagramBufPoolT) Put(b []byte) {
 		return
 	}
 	p.pool.Put(b[:0])
+}
+
+func (p *datagramBufPoolT) clear() {
+	p.pool.Clear()
 }
 
 type datagramQueue struct {

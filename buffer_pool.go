@@ -106,6 +106,7 @@ func (b *packetBuffer) putBack() {
 // fresh allocations.
 var bufferPool, largeBufferPool *ringPool[*packetBuffer]
 var poolInitOnce sync.Once
+var packetBufferPoolsReady atomic.Bool
 
 // poolCoarseTick is a monotonic 1-second tick incremented by the background
 // sweeper goroutine. Using a coarse tick avoids a time.Now() syscall on every
@@ -278,10 +279,24 @@ type ringShard[T any] struct {
 // (oldest) entries age out untouched and are reclaimed by the sweeper.
 type ringPool[T any] struct {
 	newFn     func() T
-	spool     sync.Pool // GC-cleared overflow: ring misses / evictions
+	spool     atomic.Pointer[sync.Pool] // GC-cleared overflow: ring misses / evictions
 	shards    []ringShard[T]
 	shardMask uintptr
 	byteSize  int
+}
+
+// spoolPool returns the current overflow pool. The pointer is swapped when an
+// idle release drops the cache, so a concurrent operation may still be using
+// the old pool; that pool becomes unreachable and is reclaimed by the GC.
+func (p *ringPool[T]) spoolPool() *sync.Pool {
+	if sp := p.spool.Load(); sp != nil {
+		return sp
+	}
+	sp := &sync.Pool{}
+	if p.spool.CompareAndSwap(nil, sp) {
+		return sp
+	}
+	return p.spool.Load()
 }
 
 // newRingPool creates a pool with a total ring capacity (must be a power of
@@ -298,12 +313,14 @@ func newRingPool[T any](newFn func() T, capacity, byteSize int) *ringPool[T] {
 		shards[i].buf = make([]ringEntry[T], shardCap)
 		shards[i].mask = shardCap - 1
 	}
-	return &ringPool[T]{
+	p := &ringPool[T]{
 		newFn:     newFn,
 		shards:    shards,
 		shardMask: uintptr(nShards - 1),
 		byteSize:  byteSize,
 	}
+	p.spool.Store(&sync.Pool{})
+	return p
 }
 
 //go:nosplit
@@ -333,7 +350,7 @@ func (p *ringPool[T]) get() T {
 			return v
 		}
 	}
-	if v := p.spool.Get(); v != nil {
+	if v := p.spoolPool().Get(); v != nil {
 		home.poolHit.Add(1)
 		return v.(T)
 	}
@@ -410,7 +427,7 @@ func (p *ringPool[T]) getBatch(dst []T) {
 	}
 	var poolHits, allocs uint64
 	for i := filled; i < len(dst); i++ {
-		if v := p.spool.Get(); v != nil {
+		if v := p.spoolPool().Get(); v != nil {
 			dst[i] = v.(T)
 			poolHits++
 		} else {
@@ -471,11 +488,12 @@ func (p *ringPool[T]) putBatch(src []T) {
 		}
 	}
 	for i := pushed; i < len(src); i++ {
-		if !home.tryPut(src[i], nowTick, &p.spool) {
+		spool := p.spoolPool()
+		if !home.tryPut(src[i], nowTick, spool) {
 			// Home shard is full with a non-expired head; send all remaining
 			// entries directly to the overflow pool without re-locking home.mu.
 			for j := i; j < len(src); j++ {
-				p.spool.Put(src[j])
+				spool.Put(src[j])
 			}
 			return
 		}
@@ -516,17 +534,18 @@ func (p *ringPool[T]) put(v T) {
 	home.puts.Add(1)
 	nowTick := poolCoarseTick.Load()
 
-	if home.tryPut(v, nowTick, &p.spool) {
+	spool := p.spoolPool()
+	if home.tryPut(v, nowTick, spool) {
 		return
 	}
 	nShards := len(p.shards)
 	for off := 1; off < nShards; off++ {
 		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
-		if int(s.nAtomic.Load()) < len(s.buf) && s.tryPut(v, nowTick, &p.spool) {
+		if int(s.nAtomic.Load()) < len(s.buf) && s.tryPut(v, nowTick, spool) {
 			return
 		}
 	}
-	p.spool.Put(v)
+	spool.Put(v)
 }
 
 // sweep demotes entries that have sat idle for more than poolTTLTicks from each
@@ -536,6 +555,7 @@ func (p *ringPool[T]) sweep(nowTick uint64) {
 		return
 	}
 	expiredBefore := nowTick - poolTTLTicks
+	spool := p.spoolPool()
 	for idx := range p.shards {
 		s := &p.shards[idx]
 		if s.nAtomic.Load() == 0 {
@@ -544,7 +564,7 @@ func (p *ringPool[T]) sweep(nowTick uint64) {
 		s.mu.Lock()
 		var demoted uint64
 		for i := 0; i < poolSweepBatch && s.n > 0 && s.buf[s.head].putTick < expiredBefore; i++ {
-			p.spool.Put(s.buf[s.head].v)
+			spool.Put(s.buf[s.head].v)
 			demoted++
 			s.buf[s.head] = ringEntry[T]{}
 			s.head = (s.head + 1) & s.mask
@@ -556,6 +576,25 @@ func (p *ringPool[T]) sweep(nowTick uint64) {
 		}
 		s.mu.Unlock()
 	}
+}
+
+// clear drops every idle object from the ring and swaps the overflow pool for
+// an empty one. Checked-out objects are not affected. The new overflow pool is
+// used immediately by subsequent gets/puts; the old one becomes unreachable
+// and is reclaimed by the GC.
+func (p *ringPool[T]) clear() {
+	for idx := range p.shards {
+		s := &p.shards[idx]
+		s.mu.Lock()
+		for i := range s.buf {
+			s.buf[i] = ringEntry[T]{}
+		}
+		s.head = 0
+		s.n = 0
+		s.nAtomic.Store(0)
+		s.mu.Unlock()
+	}
+	p.spool.Store(&sync.Pool{})
 }
 
 // PoolStats is a point-in-time snapshot of a ringPool's counters, mirroring
@@ -703,6 +742,7 @@ func initPools() {
 		pb.udpAddr.IP = pb.ipBuf[:0]
 		return pb
 	}, ringCapacity(protocol.MaxLargePacketBufferSize, budget), int(unsafe.Sizeof(packetBuffer{}))+protocol.MaxLargePacketBufferSize)
+	packetBufferPoolsReady.Store(true)
 
 	// Background coarse clock and sweeper: ticks poolCoarseTick once per second
 	// and periodically demotes expired objects from each ring into the

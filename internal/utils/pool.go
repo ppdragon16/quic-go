@@ -163,3 +163,20 @@ func (p *Pool[T]) Len() int {
 	}
 	return total
 }
+
+// Clear drops all values currently held by the pool. Values that have been
+// checked out with Get are unaffected; values returned later will be retained
+// again subject to the pool's capacity.
+func (p *Pool[T]) Clear() {
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		for j := range s.buf {
+			var zero T
+			s.buf[j] = zero
+		}
+		s.buf = nil
+		s.count.Store(0)
+		s.mu.Unlock()
+	}
+}
