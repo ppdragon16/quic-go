@@ -177,7 +177,10 @@ func TestPathMTUDiscovery(t *testing.T) {
 	t.Logf("max server packet size: %d, MTU: %d", maxPacketSizeServer, mtu)
 
 	require.GreaterOrEqual(t, maxPacketSizeClient, mtu-25)
-	const maxDiff = 40 // this includes the 21 bytes for the short header, 16 bytes for the encryption tag, and framing overhead
+	// This includes the 1-byte short-header type, up to 20 bytes for the
+	// connection ID, up to 4 bytes for the packet number, 16 bytes for the
+	// encryption tag, and 3 bytes for the DATAGRAM frame header.
+	const maxDiff = 44
 	require.GreaterOrEqual(t, int(initialMaxDatagramSize), protocol.MinInitialPacketSize-maxDiff)
 	require.GreaterOrEqual(t, int(finalMaxDatagramSize), maxPacketSizeClient-maxDiff)
 	// MTU discovery was disabled on the server side
