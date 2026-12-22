@@ -124,7 +124,7 @@ func lowerHeaderName(k string) string {
 	}
 	// Avoid allocating if k is already lowercase ASCII (e.g. pseudo-headers or pre-lowercased keys).
 	for i := 0; i < len(k); i++ {
-		if k[i] >= 'A' && k[i] <= 'Z' {
+		if (k[i] >= 'A' && k[i] <= 'Z') || k[i] >= 0x80 {
 			return strings.ToLower(k)
 		}
 	}

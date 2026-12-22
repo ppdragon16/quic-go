@@ -126,6 +126,10 @@ func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, erro
 	m.mutex.RUnlock()
 
 	m.mutex.Lock()
+	if m.closeErr != nil {
+		m.mutex.Unlock()
+		return *new(T), m.closeErr
+	}
 	// no need to check the two error conditions from above again
 	// * maxStream can only increase, so if the id was valid before, it definitely is valid now
 	// * highestStream is only modified by this function

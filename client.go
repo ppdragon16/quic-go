@@ -14,7 +14,7 @@ import (
 var generateConnectionIDForInitial = protocol.GenerateConnectionIDForInitial
 
 func listenUDPForTarget(udpAddr *net.UDPAddr) (*net.UDPConn, error) {
-	if udpAddr.IP.To4() != nil {
+	if udpAddr.IP == nil || udpAddr.IP.To4() != nil {
 		return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	}
 	return net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})

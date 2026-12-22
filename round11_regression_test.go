@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -69,11 +70,11 @@ func (f *round11ReceiveFC) Abandon()                                     {}
 
 type round11StreamSender struct{}
 
-func (round11StreamSender) onHasConnectionData()                                            {}
-func (round11StreamSender) onHasStreamData(protocol.StreamID, sendStreamI)                  {}
+func (round11StreamSender) onHasConnectionData()                                                {}
+func (round11StreamSender) onHasStreamData(protocol.StreamID, sendStreamI)                      {}
 func (round11StreamSender) onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter) {}
-func (round11StreamSender) onStreamCompleted(protocol.StreamID)                             {}
-func (round11StreamSender) updateStreamPriority(protocol.StreamID)                          {}
+func (round11StreamSender) onStreamCompleted(protocol.StreamID)                                 {}
+func (round11StreamSender) updateStreamPriority(protocol.StreamID)                              {}
 
 func TestReceiveStreamGetControlFrameSkipsZeroMaxStreamDataAndCancelClearsQueue(t *testing.T) {
 	fc := &round11ReceiveFC{update: 0}
@@ -214,3 +215,30 @@ func TestLRUTokenStoreInvalidCapacitiesDoNotPanic(t *testing.T) {
 	}
 }
 
+func TestIncomingStreamsMapGetOrOpenAfterCloseDoesNotPanic(t *testing.T) {
+	m := newIncomingStreamsMap(
+		protocol.StreamTypeBidi,
+		func(num protocol.StreamNum) *round11IncomingStream {
+			return &round11IncomingStream{id: num.StreamID(protocol.StreamTypeBidi, protocol.PerspectiveClient)}
+		},
+		10,
+		func(wire.Frame) {},
+	)
+	closeErr := errors.New("closed")
+	m.CloseWithError(closeErr)
+	if _, err := m.GetOrOpenStream(1); !errors.Is(err, closeErr) {
+		t.Fatalf("GetOrOpenStream after CloseWithError err = %v, want %v", err, closeErr)
+	}
+}
+
+func TestListenUDPForTargetEmptyHostUsesIPv4(t *testing.T) {
+	conn, err := listenUDPForTarget(&net.UDPAddr{Port: 443})
+	if err != nil {
+		t.Fatalf("listenUDPForTarget(empty IP): %v", err)
+	}
+	defer conn.Close()
+	la, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || la.IP.To4() == nil {
+		t.Fatalf("LocalAddr = %v, want IPv4 UDPAddr", conn.LocalAddr())
+	}
+}

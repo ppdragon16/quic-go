@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,3 +177,10 @@ func TestResponseHeaderValidationRejectsTETrailersAndBadStatus(t *testing.T) {
 	}
 }
 
+func TestLowerHeaderNameMatchesStringsToLower(t *testing.T) {
+	for _, in := range []string{"Content-Type", "content-type", ":status", "X-Custom-Header", "X-Ünicode"} {
+		if got, want := lowerHeaderName(in), strings.ToLower(in); got != want {
+			t.Fatalf("lowerHeaderName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
