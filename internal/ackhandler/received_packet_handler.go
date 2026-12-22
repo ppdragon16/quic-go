@@ -108,6 +108,23 @@ func (h *receivedPacketHandler) GetAckFrame(encLevel protocol.EncryptionLevel, n
 	}
 }
 
+func (h *receivedPacketHandler) RequeueAck(encLevel protocol.EncryptionLevel) {
+	//nolint:exhaustive // 0-RTT packets can't contain ACK frames.
+	switch encLevel {
+	case protocol.EncryptionInitial:
+		if h.initialPackets != nil {
+			h.initialPackets.RequeueAck()
+		}
+	case protocol.EncryptionHandshake:
+		if h.handshakePackets != nil {
+			h.handshakePackets.RequeueAck()
+		}
+	case protocol.Encryption1RTT:
+		h.appDataPackets.RequeueAck()
+		h.appDataPackets.ackQueued = true
+	}
+}
+
 func (h *receivedPacketHandler) IsPotentiallyDuplicate(pn protocol.PacketNumber, encLevel protocol.EncryptionLevel) bool {
 	switch encLevel {
 	case protocol.EncryptionInitial:

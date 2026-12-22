@@ -1946,6 +1946,9 @@ func (s *connection) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now 
 	case protocol.Encryption0RTT:
 		s.streamsMap.ResetFor0RTT()
 		s.framer.Handle0RTTRejection()
+		if s.datagramQueue != nil {
+			s.datagramQueue.Handle0RTTRejection()
+		}
 		return s.connFlowController.Reset()
 	}
 	return s.cryptoStreamManager.Drop(encLevel)
@@ -2707,6 +2710,9 @@ func (s *connection) NextConnection(ctx context.Context) (Connection, error) {
 	case <-s.Context().Done():
 	case <-s.HandshakeComplete():
 		s.streamsMap.UseResetMaps()
+		if s.datagramQueue != nil {
+			s.datagramQueue.UseResetMaps()
+		}
 	}
 	return s, nil
 }

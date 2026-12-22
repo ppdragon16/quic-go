@@ -238,6 +238,9 @@ func (t *Transport) DialEarly(ctx context.Context, addr net.Addr, tlsConf *utls.
 }
 
 func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsConf *utls.Config, conf *Config, use0RTT bool) (EarlyConnection, error) {
+	if tlsConf == nil {
+		return nil, errors.New("quic: utls.Config not set")
+	}
 	if err := t.init(t.isSingleUse); err != nil {
 		return nil, err
 	}
@@ -561,11 +564,11 @@ func (t *Transport) close(e error) {
 	}
 
 	e = &errTransportClosed{err: e}
-	if t.handlerMap != nil {
-		t.handlerMap.Close(e)
-	}
 	if t.server != nil {
 		t.server.close(e, false)
+	}
+	if t.handlerMap != nil {
+		t.handlerMap.Close(e)
 	}
 	if t.Tracer != nil && t.Tracer.Close != nil {
 		t.Tracer.Close()

@@ -110,6 +110,9 @@ func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) 
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if h.closed {
+		return false
+	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)
 		return false
@@ -123,6 +126,9 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if h.closed {
+		return false
+	}
 	if _, ok := h.handlers[clientDestConnID]; ok {
 		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", clientDestConnID)
 		return false
@@ -137,6 +143,14 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	return true
 }
 
+func (h *packetHandlerMap) isClosedOrHasID(id protocol.ConnectionID) (closed bool, hasID bool) {
+	h.mutex.RLock()
+	closed = h.closed
+	_, hasID = h.handlers[id]
+	h.mutex.RUnlock()
+	return closed, hasID
+}
+
 func (h *packetHandlerMap) Remove(id protocol.ConnectionID) {
 	h.mutex.Lock()
 	delete(h.handlers, id)
@@ -146,9 +160,10 @@ func (h *packetHandlerMap) Remove(id protocol.ConnectionID) {
 
 func (h *packetHandlerMap) Retire(id protocol.ConnectionID) {
 	h.mutex.RLock()
+	closed := h.closed
 	expected, ok := h.handlers[id]
 	h.mutex.RUnlock()
-	if !ok {
+	if closed || !ok {
 		return
 	}
 	h.logger.Debugf("Retiring connection ID %s in %s.", id, h.deleteRetiredConnsAfter)
@@ -180,6 +195,10 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 	}
 
 	h.mutex.Lock()
+	if h.closed {
+		h.mutex.Unlock()
+		return
+	}
 	for _, id := range ids {
 		h.handlers[id] = handler
 	}
@@ -200,7 +219,9 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 
 func (h *packetHandlerMap) AddResetToken(token protocol.StatelessResetToken, handler packetHandler) {
 	h.mutex.Lock()
-	h.resetTokens[token] = handler
+	if !h.closed {
+		h.resetTokens[token] = handler
+	}
 	h.mutex.Unlock()
 }
 

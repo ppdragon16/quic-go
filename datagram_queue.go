@@ -117,11 +117,12 @@ func (p *datagramBufPoolT) Put(b []byte) {
 }
 
 type datagramQueue struct {
-	sendMx      sync.Mutex
-	sendQueue   ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sendLen     atomic.Int32 // fast-path mirror of sendQueue.Len() for lock-free Peek()
-	sendWaiters atomic.Int32 // number of Add goroutines blocked on sent
-	sent        chan struct{} // used to notify Add that a datagram was dequeued
+	sendMx       sync.Mutex
+	sendQueue    ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sendLen      atomic.Int32 // fast-path mirror of sendQueue.Len() for lock-free Peek()
+	sendWaiters  atomic.Int32 // number of Add goroutines blocked on sent
+	sent         chan struct{} // used to notify Add that a datagram was dequeued
+	rejected0RTT bool          // set on 0-RTT rejection until NextConnection calls UseResetMaps
 
 	rcvMx      sync.Mutex
 	rcvQueue   ringbuffer.RingBuffer[[]byte]
@@ -181,6 +182,18 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 			wire.PutDatagramFrame(f)
 			return h.closeErr
 		default:
+		}
+		if h.rejected0RTT {
+			relay := h.sendWaiters.Load() > 0
+			h.sendMx.Unlock()
+			if relay {
+				select {
+				case h.sent <- struct{}{}:
+				default:
+				}
+			}
+			wire.PutDatagramFrame(f)
+			return Err0RTTRejected
 		}
 		if h.sendQueue.Cap() == 0 {
 			h.sendQueue.Init(initDatagramSendQueueLen)
@@ -385,6 +398,35 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// Handle0RTTRejection drains any 0-RTT DATAGRAM frames queued before the
+// server rejected 0-RTT so they are never leaked into 1-RTT packets, and
+// causes subsequent Add calls to fail with Err0RTTRejected until
+// UseResetMaps is called via NextConnection.
+func (h *datagramQueue) Handle0RTTRejection() {
+	h.sendMx.Lock()
+	h.rejected0RTT = true
+	for !h.sendQueue.Empty() {
+		wire.PutDatagramFrame(h.sendQueue.PopFront())
+	}
+	h.sendLen.Store(0)
+	relay := h.sendWaiters.Load() > 0
+	h.sendMx.Unlock()
+	if relay {
+		select {
+		case h.sent <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// UseResetMaps re-enables datagram sending after 0-RTT rejection once the
+// caller advances to the 1-RTT connection via NextConnection.
+func (h *datagramQueue) UseResetMaps() {
+	h.sendMx.Lock()
+	h.rejected0RTT = false
+	h.sendMx.Unlock()
 }
 
 func (h *datagramQueue) CloseWithError(e error) {

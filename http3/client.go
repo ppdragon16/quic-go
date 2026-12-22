@@ -173,15 +173,26 @@ func (c *ClientConn) handleBidirectionalStreams(streamHijacker func(FrameType, q
 
 // RoundTrip executes a request and returns a response
 func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
-	rsp, err := c.roundTrip(req)
+	rsp, _, err := c.roundTripForTransport(req, nil)
+	return rsp, err
+}
+
+func (c *ClientConn) roundTripForTransport(req *http.Request, onBodyDone func()) (*http.Response, bool, error) {
+	rsp, bodyHandled, err := c.roundTrip(req, onBodyDone)
 	if err != nil && req.Context().Err() != nil {
 		// if the context was canceled, return the context cancellation error
 		err = req.Context().Err()
 	}
-	return rsp, err
+	return rsp, bodyHandled, err
 }
 
-func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
+func (c *ClientConn) roundTrip(req *http.Request, onBodyDone func()) (*http.Response, bool, error) {
+	closeReqBody := func() {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+	}
+
 	// Immediately send out this request, if this is a 0-RTT request.
 	switch req.Method {
 	case MethodGet0RTT:
@@ -201,9 +212,11 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 			select {
 			case <-earlyConn.HandshakeComplete():
 			case <-c.connection.ctx.Done():
-				return nil, context.Cause(c.connection.ctx)
+				closeReqBody()
+				return nil, true, context.Cause(c.connection.ctx)
 			case <-req.Context().Done():
-				return nil, req.Context().Err()
+				closeReqBody()
+				return nil, true, req.Context().Err()
 			}
 		}
 	}
@@ -216,12 +229,15 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		select {
 		case <-c.connection.ReceivedSettings():
 		case <-connCtx.Done():
-			return nil, context.Cause(connCtx)
+			closeReqBody()
+			return nil, true, context.Cause(connCtx)
 		case <-req.Context().Done():
-			return nil, req.Context().Err()
+			closeReqBody()
+			return nil, true, req.Context().Err()
 		}
 		if !c.connection.Settings().EnableExtendedConnect {
-			return nil, errors.New("http3: server didn't enable Extended CONNECT")
+			closeReqBody()
+			return nil, true, errors.New("http3: server didn't enable Extended CONNECT")
 		}
 	}
 
@@ -233,7 +249,8 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		c.maxResponseHeaderBytes,
 	)
 	if err != nil {
-		return nil, err
+		closeReqBody()
+		return nil, true, err
 	}
 
 	// Request Cancellation:
@@ -249,7 +266,16 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		})
-		str.onReqDone = func() { _ = stopCancel() }
+	}
+	if stopCancel != nil || onBodyDone != nil {
+		str.onReqDone = func() {
+			if stopCancel != nil {
+				_ = stopCancel()
+			}
+			if onBodyDone != nil {
+				onBodyDone()
+			}
+		}
 	}
 
 	rsp, err := c.doRequest(req, str)
@@ -257,9 +283,9 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		if stopCancel != nil && !stopCancel() {
 			<-cancelDone
 		}
-		return nil, maybeReplaceError(err)
+		return nil, true, maybeReplaceError(err)
 	}
-	return rsp, maybeReplaceError(err)
+	return rsp, true, maybeReplaceError(err)
 }
 
 // cancelingReader reads from the io.Reader.
@@ -313,6 +339,9 @@ func (c *ClientConn) doRequest(req *http.Request, str *requestStream) (*http.Res
 		traceWroteRequest(trace, err)
 		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 	if req.Body == nil {

@@ -66,6 +66,12 @@ func (h *receivedPacketTracker) GetAckFrame() *wire.AckFrame {
 	return ack
 }
 
+// RequeueAck marks the tracker as still needing to emit an ACK frame when a
+// previously fetched ACK could not fit in the outgoing packet.
+func (h *receivedPacketTracker) RequeueAck() {
+	h.hasNewAck = true
+}
+
 func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
 	return h.packetHistory.IsPotentiallyDuplicate(pn)
 }

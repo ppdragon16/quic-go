@@ -163,9 +163,9 @@ func (t *Transport) init() error {
 
 // RoundTripOpt is like RoundTrip, but takes options.
 func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
-	rsp, err := t.roundTripOpt(req, opt)
+	rsp, bodyHandled, err := t.roundTripOpt(req, opt)
 	if err != nil {
-		if req.Body != nil {
+		if !bodyHandled && req.Body != nil {
 			req.Body.Close()
 		}
 		return nil, err
@@ -173,34 +173,34 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	return rsp, nil
 }
 
-func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
+func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, bool, error) {
 	t.initOnce.Do(func() { t.initErr = t.init() })
 	if t.initErr != nil {
-		return nil, t.initErr
+		return nil, false, t.initErr
 	}
 
 	if req.URL == nil {
-		return nil, errors.New("http3: nil Request.URL")
+		return nil, false, errors.New("http3: nil Request.URL")
 	}
 	if req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
+		return nil, false, fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
 	}
 	if req.URL.Host == "" {
-		return nil, errors.New("http3: no Host in request URL")
+		return nil, false, errors.New("http3: no Host in request URL")
 	}
 	if req.Header == nil {
-		return nil, errors.New("http3: nil Request.Header")
+		return nil, false, errors.New("http3: nil Request.Header")
 	}
 	if req.Method != "" && !validMethod(req.Method) {
-		return nil, fmt.Errorf("http3: invalid method %q", req.Method)
+		return nil, false, fmt.Errorf("http3: invalid method %q", req.Method)
 	}
 	for k, vv := range req.Header {
 		if !httpguts.ValidHeaderFieldName(k) {
-			return nil, fmt.Errorf("http3: invalid http header field name %q", k)
+			return nil, false, fmt.Errorf("http3: invalid http header field name %q", k)
 		}
 		for _, v := range vv {
 			if !httpguts.ValidHeaderFieldValue(v) {
-				return nil, fmt.Errorf("http3: invalid http header field value %q for key %v", v, k)
+				return nil, false, fmt.Errorf("http3: invalid http header field value %q for key %v", v, k)
 			}
 		}
 	}
@@ -210,27 +210,41 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	traceGetConn(trace, hostname)
 	cl, isReused, err := t.getClient(req.Context(), hostname, opt.OnlyCachedConn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	defer cl.useCount.Add(-1)
+	// Keep cl.useCount elevated until the response body finishes/closes on a
+	// successful RoundTrip so CloseIdleConnections does not kill an active stream.
+	releasedUseCount := false
+	releaseUseCount := func() { cl.useCount.Add(-1) }
+	defer func() {
+		if !releasedUseCount {
+			releaseUseCount()
+		}
+	}()
 
 	select {
 	case <-cl.dialing:
 	case <-req.Context().Done():
-		return nil, context.Cause(req.Context())
+		return nil, false, context.Cause(req.Context())
 	}
 
 	if cl.dialErr != nil {
 		t.removeClient(hostname, cl)
-		return nil, cl.dialErr
+		return nil, false, cl.dialErr
 	}
 	traceGotConn(trace, cl.conn, isReused)
-	rsp, err := cl.clientConn.RoundTrip(req)
+	var rsp *http.Response
+	var bodyHandled bool
+	if cc, ok := cl.clientConn.(*ClientConn); ok {
+		rsp, bodyHandled, err = cc.roundTripForTransport(req, releaseUseCount)
+	} else {
+		rsp, err = cl.clientConn.RoundTrip(req)
+	}
 	if err != nil {
 		// request aborted due to context cancellation
 		select {
 		case <-req.Context().Done():
-			return nil, err
+			return nil, bodyHandled, err
 		default:
 		}
 
@@ -245,16 +259,23 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 				var nerr net.Error
 				if errors.As(err, &nerr) && nerr.Timeout() {
 					if retryReq, ok := prepareRetryRequest(req); ok {
-						return t.RoundTripOpt(retryReq, opt)
+						if !bodyHandled && retryReq != req && req.Body != nil {
+							_ = req.Body.Close()
+						}
+						retryRsp, retryErr := t.RoundTripOpt(retryReq, opt)
+						return retryRsp, true, retryErr
 					}
 				}
 			}
-			return nil, err
+			return nil, bodyHandled, err
 		default:
-			return nil, err
+			return nil, bodyHandled, err
 		}
 	}
-	return rsp, nil
+	if _, ok := cl.clientConn.(*ClientConn); ok && rsp != nil && rsp.Body != nil {
+		releasedUseCount = true
+	}
+	return rsp, bodyHandled, nil
 }
 
 // prepareRetryRequest returns a request safe to replay on a freshly dialed

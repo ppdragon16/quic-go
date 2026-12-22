@@ -198,15 +198,19 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 func (p *FrameParser) isAllowedAtEncLevel(f Frame, encLevel protocol.EncryptionLevel) bool {
 	switch encLevel {
 	case protocol.EncryptionInitial, protocol.EncryptionHandshake:
-		switch f.(type) {
-		case *CryptoFrame, *AckFrame, *ConnectionCloseFrame, *PingFrame:
+		switch f := f.(type) {
+		case *CryptoFrame, *AckFrame, *PingFrame:
 			return true
+		case *ConnectionCloseFrame:
+			// RFC 9000 §12.4 Table 3 / §10.2.3: application CONNECTION_CLOSE (0x1d)
+			// is only allowed in 1-RTT packets.
+			return !f.IsApplicationError
 		default:
 			return false
 		}
 	case protocol.Encryption0RTT:
 		switch f.(type) {
-		case *CryptoFrame, *AckFrame, *ConnectionCloseFrame, *NewTokenFrame, *PathResponseFrame, *RetireConnectionIDFrame:
+		case *CryptoFrame, *AckFrame, *ConnectionCloseFrame, *NewTokenFrame, *PathResponseFrame, *RetireConnectionIDFrame, *HandshakeDoneFrame:
 			return false
 		default:
 			return true

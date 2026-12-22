@@ -693,6 +693,32 @@ func (p *packetPacker) minLongHeaderPacketLength(encLevel protocol.EncryptionLev
 	return l
 }
 
+type ackRequeuer interface {
+	RequeueAck(protocol.EncryptionLevel)
+}
+
+func requeueAck(acks ackFrameSource, encLevel protocol.EncryptionLevel) {
+	if r, ok := acks.(ackRequeuer); ok {
+		r.RequeueAck(encLevel)
+	}
+}
+
+// fitAckFrame trims the oldest ACK ranges from ack until its wire length fits
+// within maxLen, keeping at least the most recent range (AckRanges[0]).
+// Returns (nil, 0) if even a single-range ACK cannot fit.
+func fitAckFrame(ack *wire.AckFrame, maxLen protocol.ByteCount, v protocol.Version) (*wire.AckFrame, protocol.ByteCount) {
+	for {
+		ackLen := ack.Length(v)
+		if ackLen <= maxLen {
+			return ack, ackLen
+		}
+		if len(ack.AckRanges) <= 1 {
+			return nil, 0
+		}
+		ack.AckRanges = ack.AckRanges[:len(ack.AckRanges)-1]
+	}
+}
+
 func (p *packetPacker) maybeGetCryptoPacket(
 	maxPacketSize protocol.ByteCount,
 	encLevel protocol.EncryptionLevel,
@@ -706,11 +732,23 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	if onlyAck {
 		if ack := p.acks.GetAckFrame(encLevel, now, true); ack != nil {
 			hdr := p.getLongHeader(encLevel, v)
+			hdrLen := hdr.GetLength(v)
+			minPayload := max(protocol.ByteCount(1), 4-protocol.ByteCount(hdr.PacketNumberLen))
+			if hdrLen+minPayload > maxPacketSize {
+				requeueAck(p.acks, encLevel)
+				return nil, payload{}
+			}
+			fittedAck, ackLen := fitAckFrame(ack, maxPacketSize-hdrLen, v)
+			if fittedAck == nil {
+				requeueAck(p.acks, encLevel)
+				return nil, payload{}
+			}
 			pl := payload{
-				ack:    ack,
-				length: ack.Length(v),
+				ack:    fittedAck,
+				length: ackLen,
 			}
 			if p.longHeaderPacketLength(hdr, pl, v) > maxPacketSize {
+				requeueAck(p.acks, encLevel)
 				return nil, payload{}
 			}
 			return hdr, pl
@@ -752,6 +790,9 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	hdrLen := hdr.GetLength(v)
 	minPayload := max(protocol.ByteCount(1), 4-protocol.ByteCount(hdr.PacketNumberLen))
 	if hdrLen+minPayload > maxPacketSize {
+		if ack != nil {
+			requeueAck(p.acks, encLevel)
+		}
 		return nil, payload{}
 	}
 
@@ -759,11 +800,12 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	maxPacketSize -= hdrLen
 	var pl payload
 	if ack != nil {
-		ackLen := ack.Length(v)
-		if ackLen <= maxPacketSize {
-			pl.ack = ack
+		if fittedAck, ackLen := fitAckFrame(ack, maxPacketSize, v); fittedAck != nil {
+			pl.ack = fittedAck
 			pl.length = ackLen
 			maxPacketSize -= ackLen
+		} else {
+			requeueAck(p.acks, encLevel)
 		}
 	}
 	if hasRetransmission {

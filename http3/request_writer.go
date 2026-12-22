@@ -98,6 +98,11 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		}
 	}
 
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+
 	enumerateHeaders := func(f func(name, value string)) {
 		// 8.1.2.3 Request Pseudo-Header Fields
 		// The :path pseudo-header field includes the path and query parts of the
@@ -105,8 +110,8 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		// followed by the query production (see Sections 3.3 and 3.4 of
 		// [RFC3986]).
 		f(":authority", host)
-		f(":method", req.Method)
-		if req.Method != http.MethodConnect || isExtendedConnect {
+		f(":method", method)
+		if method != http.MethodConnect || isExtendedConnect {
 			f(":path", path)
 			f(":scheme", req.URL.Scheme)
 		}
@@ -152,7 +157,7 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 				f(lowerK, v)
 			}
 		}
-		if shouldSendReqContentLength(req.Method, contentLength) {
+		if shouldSendReqContentLength(method, contentLength) {
 			f("content-length", strconv.FormatInt(contentLength, 10))
 		}
 		if addGzipHeader {

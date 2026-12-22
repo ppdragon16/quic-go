@@ -31,40 +31,48 @@ func TestConfigValidation(t *testing.T) {
 	})
 
 	t.Run("stream limits", func(t *testing.T) {
-		conf := &Config{
+		orig := &Config{
 			MaxIncomingStreams:    1<<60 + 1,
 			MaxIncomingUniStreams: 1<<60 + 2,
 		}
-		require.NoError(t, validateConfig(conf))
+		require.NoError(t, validateConfig(orig))
+		// validateConfig must not mutate caller-owned config.
+		require.Equal(t, int64(1<<60+1), orig.MaxIncomingStreams)
+		conf := populateConfig(orig)
 		require.Equal(t, int64(1<<60), conf.MaxIncomingStreams)
 		require.Equal(t, int64(1<<60), conf.MaxIncomingUniStreams)
 	})
 
 	t.Run("flow control windows", func(t *testing.T) {
-		conf := &Config{
+		orig := &Config{
 			MaxStreamReceiveWindow:     quicvarint.Max + 1,
 			MaxConnectionReceiveWindow: quicvarint.Max + 2,
 		}
-		require.NoError(t, validateConfig(conf))
+		require.NoError(t, validateConfig(orig))
+		require.Equal(t, uint64(quicvarint.Max+1), orig.MaxStreamReceiveWindow)
+		conf := populateConfig(orig)
 		require.Equal(t, uint64(quicvarint.Max), conf.MaxStreamReceiveWindow)
 		require.Equal(t, uint64(quicvarint.Max), conf.MaxConnectionReceiveWindow)
 	})
 
 	t.Run("initial packet size", func(t *testing.T) {
 		// not set
-		conf := &Config{InitialPacketSize: 0}
-		require.NoError(t, validateConfig(conf))
-		require.Zero(t, conf.InitialPacketSize)
+		orig := &Config{InitialPacketSize: 0}
+		require.NoError(t, validateConfig(orig))
+		require.Zero(t, orig.InitialPacketSize)
+		require.Equal(t, uint16(protocol.InitialPacketSize), populateConfig(orig).InitialPacketSize)
 
 		// too small
-		conf = &Config{InitialPacketSize: 10}
-		require.NoError(t, validateConfig(conf))
-		require.Equal(t, uint16(1200), conf.InitialPacketSize)
+		orig = &Config{InitialPacketSize: 10}
+		require.NoError(t, validateConfig(orig))
+		require.Equal(t, uint16(10), orig.InitialPacketSize)
+		require.Equal(t, uint16(1200), populateConfig(orig).InitialPacketSize)
 
 		// too large
-		conf = &Config{InitialPacketSize: protocol.MaxPacketBufferSize + 1}
-		require.NoError(t, validateConfig(conf))
-		require.Equal(t, uint16(protocol.MaxPacketBufferSize), conf.InitialPacketSize)
+		orig = &Config{InitialPacketSize: protocol.MaxPacketBufferSize + 1}
+		require.NoError(t, validateConfig(orig))
+		require.Equal(t, uint16(protocol.MaxPacketBufferSize+1), orig.InitialPacketSize)
+		require.Equal(t, uint16(protocol.MaxPacketBufferSize), populateConfig(orig).InitialPacketSize)
 	})
 }
 

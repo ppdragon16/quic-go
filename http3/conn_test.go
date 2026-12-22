@@ -389,10 +389,13 @@ var _ = Describe("Connection", func() {
 			b := quicvarint.Append([]byte{}, strID/4)
 			b = append(b, []byte("foobar")...)
 			delivered := make(chan struct{})
+			testDone := make(chan struct{})
+			defer close(testDone)
 			var recvCalls int
 			qconn.EXPECT().ReceiveDatagram(gomock.Any()).DoAndReturn(func(context.Context) ([]byte, error) {
 				recvCalls++
 				if recvCalls > 1 {
+					<-testDone
 					return nil, errors.New("test done")
 				}
 				close(delivered)

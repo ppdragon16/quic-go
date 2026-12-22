@@ -52,8 +52,9 @@ type connection struct {
 
 	decoder *qpack.Decoder
 
-	streamMx sync.Mutex
-	streams  map[protocol.StreamID]*datagrammer
+	streamMx        sync.Mutex
+	streams         map[protocol.StreamID]*datagrammer
+	datagramRecvErr error
 
 	settings         *Settings
 	receivedSettings chan struct{}
@@ -133,7 +134,11 @@ func (c *connection) openRequestStream(
 	}
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = datagrams
+	recvErr := c.datagramRecvErr
 	c.streamMx.Unlock()
+	if datagrams != nil && recvErr != nil {
+		datagrams.SetReceiveError(recvErr)
+	}
 	qstr := newStateTrackingStream(str, c, setter)
 	rsp := &http.Response{}
 	hstr := newStream(qstr, c, datagrams, func(r io.Reader, l uint64) error {
@@ -187,12 +192,16 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 		strID := str.StreamID()
 		c.streamMx.Lock()
 		c.streams[strID] = datagrams
+		recvErr := c.datagramRecvErr
 		if c.idleTimeout > 0 {
 			if len(c.streams) == 1 {
 				c.idleTimer.Stop()
 			}
 		}
 		c.streamMx.Unlock()
+		if datagrams != nil && recvErr != nil {
+			datagrams.SetReceiveError(recvErr)
+		}
 		str = newStateTrackingStream(str, c, setter)
 	}
 	return str, datagrams, nil
@@ -359,6 +368,21 @@ func (c *connection) sendDatagram(streamID protocol.StreamID, b []byte) error {
 	return err
 }
 
+func (c *connection) failAllDatagramReceivers(err error) {
+	c.streamMx.Lock()
+	c.datagramRecvErr = err
+	var dgs []*datagrammer
+	for _, dg := range c.streams {
+		if dg != nil {
+			dgs = append(dgs, dg)
+		}
+	}
+	c.streamMx.Unlock()
+	for _, dg := range dgs {
+		dg.SetReceiveError(err)
+	}
+}
+
 func (c *connection) ReleaseDatagram(data []byte) {
 	c.Connection.ReleaseDatagram(data)
 }
@@ -367,18 +391,23 @@ func (c *connection) receiveDatagrams() error {
 	for {
 		b, err := c.Connection.ReceiveDatagram(context.Background())
 		if err != nil {
+			c.failAllDatagramReceivers(err)
 			return err
 		}
 		quarterStreamID, n, err := quicvarint.Parse(b)
 		if err != nil {
 			c.Connection.ReleaseDatagram(b)
 			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
-			return fmt.Errorf("could not read quarter stream id: %w", err)
+			derr := fmt.Errorf("could not read quarter stream id: %w", err)
+			c.failAllDatagramReceivers(derr)
+			return derr
 		}
 		if quarterStreamID > maxQuarterStreamID {
 			c.Connection.ReleaseDatagram(b)
 			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
-			return fmt.Errorf("invalid quarter stream id: %w", err)
+			derr := fmt.Errorf("invalid quarter stream id: %w", err)
+			c.failAllDatagramReceivers(derr)
+			return derr
 		}
 		streamID := protocol.StreamID(4 * quarterStreamID)
 		c.streamMx.Lock()

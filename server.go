@@ -768,44 +768,73 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		}
 		tracer = config.Tracer(ctx, protocol.PerspectiveServer, connID)
 	}
-	connID, err := s.connIDGenerator.GenerateConnectionID()
-	if err != nil {
-		if tracer != nil && tracer.Close != nil {
-			tracer.Close()
+	const maxServerConnIDAttempts = 5
+	var connID protocol.ConnectionID
+	var added bool
+	for attempt := range maxServerConnIDAttempts {
+		var err error
+		nextID, err := s.connIDGenerator.GenerateConnectionID()
+		if err != nil {
+			if tracer != nil && tracer.Close != nil {
+				tracer.Close()
+			}
+			cancel(err)
+			if p.buffer != nil {
+				p.buffer.Release()
+			}
+			return err
 		}
-		cancel(err)
-		if p.buffer != nil {
-			p.buffer.Release()
+		if attempt > 0 && nextID == connID {
+			break
 		}
-		return err
+		connID = nextID
+		s.logger.Debugf("Changing connection ID to %s.", connID)
+		conn = s.newConn(
+			ctx,
+			cancel,
+			newSendConn(s.conn, p.remoteAddr, p.info, s.logger),
+			s.connHandler,
+			origDestConnID,
+			retrySrcConnID,
+			hdr.DestConnectionID,
+			hdr.SrcConnectionID,
+			connID,
+			s.connIDGenerator,
+			s.statelessResetter,
+			config,
+			s.tlsConf,
+			s.tokenGenerator,
+			clientAddrVerified,
+			tracer,
+			s.logger,
+			hdr.Version,
+		)
+		conn.handlePacket(p)
+		// Adding the connection fails if either the client's chosen Destination
+		// Connection ID or our freshly generated local connID is already in use.
+		if s.connHandler.AddWithConnID(hdr.DestConnectionID, connID, conn) {
+			added = true
+			break
+		}
+		// Only retry when the local server connID randomly collided on a live
+		// packetHandlerMap (not when the client's DestConnectionID already exists
+		// or the handler map is closed).
+		pm, isMap := s.connHandler.(*packetHandlerMap)
+		if !isMap || attempt == maxServerConnIDAttempts-1 {
+			break
+		}
+		closed, clientExists := pm.isClosedOrHasID(hdr.DestConnectionID)
+		if closed || clientExists {
+			break
+		}
+		if realConn, ok := conn.(*connection); ok {
+			_, _ = realConn.receivedPackets.Pop()
+			_ = realConn.cryptoStreamHandler.Close()
+		} else {
+			break
+		}
 	}
-	s.logger.Debugf("Changing connection ID to %s.", connID)
-	conn = s.newConn(
-		ctx,
-		cancel,
-		newSendConn(s.conn, p.remoteAddr, p.info, s.logger),
-		s.connHandler,
-		origDestConnID,
-		retrySrcConnID,
-		hdr.DestConnectionID,
-		hdr.SrcConnectionID,
-		connID,
-		s.connIDGenerator,
-		s.statelessResetter,
-		config,
-		s.tlsConf,
-		s.tokenGenerator,
-		clientAddrVerified,
-		tracer,
-		s.logger,
-		hdr.Version,
-	)
-	conn.handlePacket(p)
-	// Adding the connection will fail if the client's chosen Destination Connection ID is already in use.
-	// This is very unlikely: Even if an attacker chooses a connection ID that's already in use,
-	// under normal circumstances the packet would just be routed to that connection.
-	// The only time this collision will occur if we receive the two Initial packets at the same time.
-	if added := s.connHandler.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
+	if !added {
 		s.deleteZeroRTTQueue(hdr.DestConnectionID)
 		if realConn, ok := conn.(*connection); ok {
 			// Never run realConn or touch s.connHandler: realConn's connIDGenerator
