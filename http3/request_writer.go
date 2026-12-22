@@ -1,16 +1,13 @@
 package http3
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
 	"strings"
-	"sync"
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
@@ -21,55 +18,30 @@ import (
 
 const bodyCopyBufferSize = 8 * 1024
 
-type requestWriter struct {
-	mutex     sync.Mutex
-	encoder   *qpack.Encoder
-	headerBuf *bytes.Buffer
-}
+type requestWriter struct{}
 
 func newRequestWriter() *requestWriter {
-	headerBuf := &bytes.Buffer{}
-	encoder := qpack.NewEncoder(headerBuf)
-	return &requestWriter{
-		encoder:   encoder,
-		headerBuf: headerBuf,
-	}
+	return &requestWriter{}
 }
 
 func (w *requestWriter) WriteRequestHeader(str quic.Stream, req *http.Request, gzip bool) error {
 	// TODO: figure out how to add support for trailers
-	var buf bytes.Buffer
-	if err := w.writeHeaders(&buf, req, gzip); err != nil {
+	pb := getHeaderEncoderBuf()
+	defer putHeaderEncoderBuf(pb)
+
+	if err := w.encodeHeaders(pb.enc, req, gzip, "", actualContentLength(req)); err != nil {
 		return err
 	}
-	if _, err := str.Write(buf.Bytes()); err != nil {
+
+	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
+	buf = append(buf, pb.headerBuf.Bytes()...)
+	pb.outBuf = buf
+	if _, err := str.Write(buf); err != nil {
 		return err
 	}
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceWroteHeaders(trace)
 	return nil
-}
-
-func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool) error {
-	w.mutex.Lock()
-	defer w.mutex.Unlock()
-	defer w.encoder.Close()
-	defer w.headerBuf.Reset()
-
-	if err := w.encodeHeaders(req, gzip, "", actualContentLength(req)); err != nil {
-		return err
-	}
-
-	var hdrBuf [16]byte
-	hdr := (&headersFrame{Length: uint64(w.headerBuf.Len())}).Append(hdrBuf[:0])
-	if bb, ok := wr.(*bytes.Buffer); ok {
-		bb.Grow(len(hdr) + w.headerBuf.Len())
-	}
-	if _, err := wr.Write(hdr); err != nil {
-		return err
-	}
-	_, err := wr.Write(w.headerBuf.Bytes())
-	return err
 }
 
 func isExtendedConnectRequest(req *http.Request) bool {
@@ -80,7 +52,7 @@ func isExtendedConnectRequest(req *http.Request) bool {
 // Modified to support Extended CONNECT:
 // Contrary to what the godoc for the http.Request says,
 // we do respect the Proto field if the method is CONNECT.
-func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) error {
+func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, addGzipHeader bool, trailers string, contentLength int64) error {
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
@@ -196,7 +168,7 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 	// Write the headers.
 	enumerateHeaders(func(name, value string) {
 		name = strings.ToLower(name)
-		w.encoder.WriteField(qpack.HeaderField{Name: name, Value: value})
+		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {
 			traceWroteHeaderField(trace, name, value)
 		}

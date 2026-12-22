@@ -40,8 +40,6 @@ type RequestStream interface {
 	ReadResponse() (*http.Response, error)
 }
 
-const maxCoalesceDataFrameSize = 1024
-
 type stream struct {
 	quic.Stream
 	conn *connection
@@ -135,7 +133,8 @@ func (s *stream) Write(b []byte) (int, error) {
 	s.buf = s.buf[:0]
 	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
 	hdrLen := len(s.buf)
-	if len(b) <= maxCoalesceDataFrameSize {
+	maxFirst := protocol.MaxPacketBufferSize - hdrLen
+	if len(b) <= maxFirst {
 		s.buf = append(s.buf, b...)
 		n, err := s.Stream.Write(s.buf)
 		if n <= hdrLen {
@@ -143,10 +142,19 @@ func (s *stream) Write(b []byte) (int, error) {
 		}
 		return n - hdrLen, err
 	}
-	if _, err := s.Stream.Write(s.buf); err != nil {
-		return 0, err
+	// Coalesce the DATA frame header with the first MTU-sized chunk to avoid
+	// sending a standalone tiny header write (extra StreamFrame, lock, wake).
+	s.buf = append(s.buf, b[:maxFirst]...)
+	n, err := s.Stream.Write(s.buf)
+	written := 0
+	if n > hdrLen {
+		written = n - hdrLen
 	}
-	return s.Stream.Write(b)
+	if err != nil {
+		return written, err
+	}
+	n2, err := s.Stream.Write(b[maxFirst:])
+	return written + n2, err
 }
 
 func (s *stream) writeUnframed(b []byte) (int, error) {
@@ -223,13 +231,22 @@ func (s *requestStream) SendRequestHeader(req *http.Request) error {
 }
 
 func (s *requestStream) ReadResponse() (*http.Response, error) {
-	fp := &frameParser{
-		conn: s.conn,
-		r: &tracingReader{
-			Reader: s.Stream,
-			first:  &s.firstByte,
-			trace:  s.trace,
-		},
+	var fp *frameParser
+	if s.trace != nil && s.trace.GotFirstResponseByte != nil {
+		fp = &frameParser{
+			conn: s.conn,
+			r: &tracingReader{
+				Reader: s.Stream,
+				first:  &s.firstByte,
+				trace:  s.trace,
+			},
+		}
+	} else {
+		if s.fp.r == nil {
+			s.fp.r = s.Stream
+			s.fp.conn = s.conn
+		}
+		fp = &s.fp
 	}
 	frame, err := fp.ParseNext()
 	if err != nil {
@@ -247,7 +264,8 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 		s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
 	}
-	headerBlock := make([]byte, hf.Length)
+	headerBlock, pooled := getQPACKDecodeBuf(hf.Length)
+	defer putQPACKDecodeBuf(headerBlock, pooled)
 	if _, err := io.ReadFull(s.Stream, headerBlock); err != nil {
 		s.Stream.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))

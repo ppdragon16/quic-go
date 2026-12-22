@@ -691,13 +691,15 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
 		return
 	}
-	headerBlock := make([]byte, hf.Length)
+	headerBlock, pooled := getQPACKDecodeBuf(hf.Length)
 	if _, err := io.ReadFull(str, headerBlock); err != nil {
+		putQPACKDecodeBuf(headerBlock, pooled)
 		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		return
 	}
 	req, err := requestFromHeadersIncremental(decoder.Decode(headerBlock), int(s.maxHeaderBytes()))
+	putQPACKDecodeBuf(headerBlock, pooled)
 	if err != nil {
 		errCode := ErrCodeMessageError
 		var qpackErr *qpackError

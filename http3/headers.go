@@ -13,8 +13,27 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	quicpool "github.com/daeuniverse/quic-go/pool"
 	"github.com/quic-go/qpack"
 )
+
+const maxPooledDecodeBufSize = 64 << 10
+
+func getQPACKDecodeBuf(l uint64) ([]byte, bool) {
+	if l == 0 {
+		return nil, false
+	}
+	if l <= maxPooledDecodeBufSize {
+		return quicpool.GetBuffer(int(l)), true
+	}
+	return make([]byte, l), false
+}
+
+func putQPACKDecodeBuf(b []byte, pooled bool) {
+	if pooled {
+		quicpool.PutBuffer(b)
+	}
+}
 
 // decodeFull decodes a complete QPACK header block into a slice of header
 // fields. It mirrors the removed qpack.Decoder.DecodeFull API and is kept for

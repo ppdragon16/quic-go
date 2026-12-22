@@ -153,7 +153,8 @@ func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http
 		return nil, fmt.Errorf("HEADERS frame too large: %d bytes (max: %d)", l, maxHeaderBytes)
 	}
 
-	b := make([]byte, l)
+	b, pooled := getQPACKDecodeBuf(l)
+	defer putQPACKDecodeBuf(b, pooled)
 	if _, err := io.ReadFull(r, b); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, io.ErrUnexpectedEOF

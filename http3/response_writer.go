@@ -30,15 +30,15 @@ const maxSmallResponseSize = 4096
 
 const maxPooledHeaderBufCap = 64 << 10
 
-type responseHeaderBuf struct {
+type headerEncoderBuf struct {
 	headerBuf bytes.Buffer
 	enc       *qpack.Encoder
 	outBuf    []byte
 }
 
-var responseHeaderBufPool = sync.Pool{
+var headerEncoderBufPool = sync.Pool{
 	New: func() any {
-		b := &responseHeaderBuf{
+		b := &headerEncoderBuf{
 			outBuf: make([]byte, 0, 256),
 		}
 		b.headerBuf.Grow(256)
@@ -47,18 +47,18 @@ var responseHeaderBufPool = sync.Pool{
 	},
 }
 
-func getResponseHeaderBuf() *responseHeaderBuf {
-	return responseHeaderBufPool.Get().(*responseHeaderBuf)
+func getHeaderEncoderBuf() *headerEncoderBuf {
+	return headerEncoderBufPool.Get().(*headerEncoderBuf)
 }
 
-func putResponseHeaderBuf(b *responseHeaderBuf) {
+func putHeaderEncoderBuf(b *headerEncoderBuf) {
 	_ = b.enc.Close()
 	if b.headerBuf.Cap() > maxPooledHeaderBufCap || cap(b.outBuf) > maxPooledHeaderBufCap {
 		return
 	}
 	b.headerBuf.Reset()
 	b.outBuf = b.outBuf[:0]
-	responseHeaderBufPool.Put(b)
+	headerEncoderBufPool.Put(b)
 }
 
 type responseWriter struct {
@@ -231,8 +231,8 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 }
 
 func (w *responseWriter) writeHeader(status int) error {
-	pb := getResponseHeaderBuf()
-	defer putResponseHeaderBuf(pb)
+	pb := getHeaderEncoderBuf()
+	defer putHeaderEncoderBuf(pb)
 
 	if err := pb.enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
 		return err
@@ -344,8 +344,8 @@ func (w *responseWriter) writeTrailers() error {
 		return nil
 	}
 
-	pb := getResponseHeaderBuf()
-	defer putResponseHeaderBuf(pb)
+	pb := getHeaderEncoderBuf()
+	defer putHeaderEncoderBuf(pb)
 
 	for trailer := range w.trailers {
 		trailerName := strings.ToLower(strings.TrimPrefix(trailer, http.TrailerPrefix))

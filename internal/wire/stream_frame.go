@@ -175,14 +175,13 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 	new.Data = quicpool.GetBuffer(int(n))
 	copy(new.Data, f.Data[:n])
 
-	// Allocate fresh for the remainder — reslicing f.Data would reduce cap
-	// and break quicpool.PutBuffer's size-class matching (cap(buf) determines bucket).
+	// Shift the remainder in-place so cap(f.Data) stays unchanged for
+	// quicpool.PutBuffer's size-class matching while avoiding an extra
+	// GetBuffer + PutBuffer pair on every split.
 	remaining := len(f.Data) - int(n)
 	if remaining > 0 {
-		newRemaining := quicpool.GetBuffer(remaining)
-		copy(newRemaining, f.Data[n:])
-		quicpool.PutBuffer(f.Data)
-		f.Data = newRemaining
+		copy(f.Data, f.Data[n:])
+		f.Data = f.Data[:remaining]
 	} else {
 		quicpool.PutBuffer(f.Data)
 		f.Data = nil
