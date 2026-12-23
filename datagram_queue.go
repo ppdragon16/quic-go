@@ -11,6 +11,7 @@ import (
 	"github.com/daeuniverse/quic-go/internal/utils"
 	"github.com/daeuniverse/quic-go/internal/utils/ringbuffer"
 	"github.com/daeuniverse/quic-go/internal/wire"
+	quicpool "github.com/daeuniverse/quic-go/pool"
 )
 
 const (
@@ -26,15 +27,6 @@ const (
 	// bursts (game server explosions, mass player events) without silent drops.
 	initDatagramRcvQueueLen = 128
 	maxDatagramRcvQueueLen  = 512
-	// maxDatagramBufPoolLen bounds how many receive buffers are retained for
-	// reuse. It must cover the worst-case in-flight depth, not just this
-	// queue: the MASQUE consumer adds another maxUDPFlows*4 (=512) slots of
-	// readCh on top of maxDatagramRcvQueueLen, so a burst can hold >1024
-	// buffers. With a 256-slot pool every datagram beyond 256 in flight
-	// allocated on Get and was dropped on Put — a permanent per-datagram
-	// allocation treadmill (117MB cumulative in a MASQUE-relay heap profile).
-	// 1024 x 1452B = ~1.5MB worst-case retention.
-	maxDatagramBufPoolLen = 1024
 )
 
 // datagramSendQueueFullTimeout bounds how long Add waits on a full send queue
@@ -61,117 +53,24 @@ var datagramSendQueueFullTimeout = 5 * time.Second
 // the error as a signal that the transport is stalled and retire it.
 var ErrDatagramQueueFullTimeout = errors.New("datagram send queue full: timed out")
 
-// datagramBufPool recycles the receive-side datagram buffers. Incoming
-// DATAGRAM frames are copied out of the packet buffer into one of these,
-// handed to ReceiveDatagram, and returned via ReleaseDatagram. Without the
-// pool, every inbound datagram allocates (line-rate UDP relay = constant GC
-// pressure); with it, buffers are reused and only the ones actually in flight
-// are live.
-//
-// A sharded, bounded LIFO pool (utils.Pool) is used instead of sync.Pool or a
-// single channel: sync.Pool boxes []byte into an interface on every Put/Get and
-// is emptied at every GC, while a single channel contends on one mutex across
-// cores. utils.Pool spreads callers across 8 cache-line-isolated LIFO shards,
-// survives GC, avoids interface boxing, and preserves the exact max cap.
-var datagramBufPool *datagramBufPoolT
-var datagramBufPoolOnce sync.Once
-var datagramBufPoolReady atomic.Bool
-
-// getDatagramBufPool lazily initializes the receive-side datagram buffer pool
-// on first use instead of at package init, so processes that never receive a
-// QUIC datagram do not pay the pool's pre-warm cost.
-func getDatagramBufPool() *datagramBufPoolT {
-	datagramBufPoolOnce.Do(func() {
-		datagramBufPool = newDatagramBufPool()
-		datagramBufPoolReady.Store(true)
-	})
-	return datagramBufPool
-}
-
-type datagramBufPoolT struct {
-	pool *utils.Pool[[]byte]
-
-	gets   atomic.Uint64
-	puts   atomic.Uint64
-	hits   atomic.Uint64
-	allocs atomic.Uint64
-}
-
-func newDatagramBufPool() *datagramBufPoolT {
-	p := &datagramBufPoolT{
-		pool: utils.NewPool(func() []byte {
-			return make([]byte, 0, protocol.MaxPacketBufferSize)
-		}, maxDatagramBufPoolLen),
-	}
-	// warm the pool so the first bursts don't all allocate
-	for i := 0; i < maxDatagramBufPoolLen/4; i++ {
-		p.pool.Put(make([]byte, 0, protocol.MaxPacketBufferSize))
-	}
-	return p
-}
-
-func (p *datagramBufPoolT) Get() []byte {
-	p.gets.Add(1)
-	buf, hit := p.pool.GetWithHit()
-	if hit {
-		p.hits.Add(1)
-	} else {
-		p.allocs.Add(1)
-	}
-	return buf[:0]
-}
-
-func (p *datagramBufPoolT) Put(b []byte) {
-	if cap(b) != protocol.MaxPacketBufferSize {
-		// Not one of ours (oversized datagram or caller buffer): let GC
-		// reclaim it instead of pinning a large allocation in the pool.
-		return
-	}
-	p.puts.Add(1)
-	p.pool.Put(b[:0])
-}
-
-func (p *datagramBufPoolT) clear() {
-	p.pool.Clear()
-}
-
-func (p *datagramBufPoolT) stats() PoolStats {
-	return PoolStats{
-		Gets:      p.gets.Load(),
-		Puts:      p.puts.Load(),
-		RingHit:   p.hits.Load(),
-		Alloc:     p.allocs.Load(),
-		Occupancy: p.pool.Len(),
-		Max:       maxDatagramBufPoolLen,
-		ByteSize:  protocol.MaxPacketBufferSize,
-	}
-}
-
-// DatagramBufferPoolStats returns a snapshot of the package-level QUIC
-// DATAGRAM receive buffer pool. The pool is lazily initialized, so an unused
-// process reports zero occupancy with the pool's configured limit and buffer
-// size instead of forcing initialization.
-func DatagramBufferPoolStats() PoolStats {
-	if !datagramBufPoolReady.Load() {
-		return PoolStats{
-			Max:      maxDatagramBufPoolLen,
-			ByteSize: protocol.MaxPacketBufferSize,
-		}
-	}
-	return datagramBufPool.stats()
-}
+// The receive-side DATAGRAM buffers come from the injected buffer pool
+// (quicpool.GetBuffer / quicpool.PutBuffer): dae points those at its size-class
+// pool, so a datagram takes a buffer of its own payload size class and is
+// accounted, budgeted and swept there. Incoming DATAGRAM frames are copied out
+// of the packet buffer into one of these, handed to ReceiveDatagram, and
+// returned via ReleaseDatagram.
 
 type datagramQueue struct {
 	sendMx       sync.Mutex
 	sendQueue    ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sendLen      atomic.Int32 // fast-path mirror of sendQueue.Len() for lock-free Peek()
-	sendWaiters  atomic.Int32 // number of Add goroutines blocked on sent
+	sendLen      atomic.Int32  // fast-path mirror of sendQueue.Len() for lock-free Peek()
+	sendWaiters  atomic.Int32  // number of Add goroutines blocked on sent
 	sent         chan struct{} // used to notify Add that a datagram was dequeued
 	rejected0RTT bool          // set on 0-RTT rejection until NextConnection calls UseResetMaps
 
 	rcvMx      sync.Mutex
 	rcvQueue   ringbuffer.RingBuffer[[]byte]
-	rcvWaiters atomic.Int32 // number of Receive goroutines blocked on rcvd
+	rcvWaiters atomic.Int32  // number of Receive goroutines blocked on rcvd
 	rcvd       chan struct{} // used to notify Receive that a new datagram was received
 
 	closeErr error
@@ -352,13 +251,7 @@ func (h *datagramQueue) Pop() {
 // may reuse f immediately after it returns.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	payloadLen := len(f.Data)
-	buf := getDatagramBufPool().Get()
-	if cap(buf) < payloadLen {
-		getDatagramBufPool().Put(buf)
-		buf = make([]byte, payloadLen)
-	} else {
-		buf = buf[:payloadLen]
-	}
+	buf := quicpool.GetBuffer(payloadLen)
 	copy(buf, f.Data)
 	var queued bool
 	var notify bool
@@ -390,7 +283,7 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 		// The queue is at its cap: the datagram is dropped, but the receive
 		// pool buffer must still be returned (ReleaseDatagram never runs for
 		// a datagram nobody received).
-		getDatagramBufPool().Put(buf)
+		quicpool.PutBuffer(buf)
 		if h.logger.Debug() {
 			h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", payloadLen)
 		}
@@ -405,12 +298,9 @@ func (h *datagramQueue) ReleaseDatagram(data []byte) {
 	if data == nil {
 		return
 	}
-	if cap(data) != protocol.MaxPacketBufferSize {
-		// Buffer was not taken from the pool (oversized datagram or a
-		// caller-supplied buffer); let GC reclaim it.
-		return
-	}
-	getDatagramBufPool().Put(data)
+	// The class pool ignores slices whose capacity is not a size class (e.g. a
+	// caller-supplied or oversized buffer), so no guard is needed here.
+	quicpool.PutBuffer(data)
 }
 
 // Receive gets a received DATAGRAM frame.
@@ -490,7 +380,7 @@ func (h *datagramQueue) CloseWithError(e error) {
 	h.sendMx.Unlock()
 	h.rcvMx.Lock()
 	for !h.rcvQueue.Empty() {
-		getDatagramBufPool().Put(h.rcvQueue.PopFront())
+		quicpool.PutBuffer(h.rcvQueue.PopFront())
 	}
 	h.rcvMx.Unlock()
 }

@@ -82,7 +82,4 @@ func releaseBufferPoolsLocked() {
 		bufferPool.clear()
 		largeBufferPool.clear()
 	}
-	if datagramBufPoolReady.Load() {
-		datagramBufPool.clear()
-	}
 }
