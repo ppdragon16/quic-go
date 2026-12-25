@@ -363,16 +363,38 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 			cancel:  cancel,
 		}
 		go func() {
-			defer close(cl.dialing)
+			dialingClosed := false
+			defer func() {
+				if !dialingClosed {
+					close(cl.dialing)
+				}
+			}()
 			defer cancel()
 			conn, rt, err := t.dial(dialCtx, hostname)
 			if err != nil {
 				cl.dialErr = err
+				dialingClosed = true
+				close(cl.dialing)
 				t.removeClient(hostname, cl)
 				return
 			}
-			cl.conn = conn
-			cl.clientConn = rt
+			// Serialize publishing the dialed connection against eviction in
+			// releaseUseCount / Close / CloseIdleConnections so a connection
+			// dialed after eviction is closed immediately rather than leaked.
+			t.mutex.Lock()
+			evicted := t.clients[hostname] != cl
+			if evicted {
+				cl.dialErr = context.Canceled
+			} else {
+				cl.conn = conn
+				cl.clientConn = rt
+			}
+			dialingClosed = true
+			close(cl.dialing)
+			t.mutex.Unlock()
+			if evicted {
+				_ = conn.CloseWithError(0, "")
+			}
 		}()
 		t.clients[hostname] = cl
 	}

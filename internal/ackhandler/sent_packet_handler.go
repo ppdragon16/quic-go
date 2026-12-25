@@ -1053,6 +1053,7 @@ func (h *sentPacketHandler) ResetForRetry(now time.Time) {
 		if !p.declaredLost && !p.skippedPacket {
 			h.queueFramesForRetransmission(p)
 		}
+		_ = h.initialPackets.history.Remove(p.PacketNumber)
 		putPacket(p)
 		return true, nil
 	})
@@ -1062,6 +1063,7 @@ func (h *sentPacketHandler) ResetForRetry(now time.Time) {
 		if !p.declaredLost && !p.skippedPacket {
 			h.queueFramesForRetransmission(p)
 		}
+		_ = h.appDataPackets.history.Remove(p.PacketNumber)
 		putPacket(p)
 		return true, nil
 	})

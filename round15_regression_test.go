@@ -1,11 +1,13 @@
 package quic
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/handshake"
+	mockackhandler "github.com/daeuniverse/quic-go/internal/mocks/ackhandler"
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/qerr"
 	"github.com/daeuniverse/quic-go/internal/utils"
@@ -74,6 +76,85 @@ func TestHandleHandshakeCompleteRejects0RTTParamDowngrade(t *testing.T) {
 		t.Fatal("handshakeCompleteChan must not be closed on 0-RTT param downgrade")
 	default:
 	}
+}
+
+type noopCryptoStreamHandler struct {
+	cryptoStreamHandler
+}
+
+func (*noopCryptoStreamHandler) SetHandshakeConfirmed() {}
+
+func TestHandleHandshakeConfirmedNilMTUDiscovererDoesNotPanic(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sc := NewMockSendConn(mockCtrl)
+	sc.EXPECT().capabilities().Return(connCapabilities{DF: true}).AnyTimes()
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	sph.EXPECT().DropPackets(protocol.EncryptionHandshake, gomock.Any())
+	rph := mockackhandler.NewMockReceivedPacketHandler(mockCtrl)
+	rph.EXPECT().DropPackets(protocol.EncryptionHandshake)
+	csm := newCryptoStreamManager(nil, newCryptoStream(), nil)
+
+	c := &connection{
+		conn:                  sc,
+		config:                populateConfig(nil),
+		perspective:           protocol.PerspectiveClient,
+		droppedInitialKeys:    true,
+		sentPacketHandler:     sph,
+		receivedPacketHandler: rph,
+		retransmissionQueue:   newRetransmissionQueue(),
+		cryptoStreamManager:   csm,
+		cryptoStreamHandler:   &noopCryptoStreamHandler{},
+		logger:                utils.DefaultLogger,
+		mtuDiscoverer:         nil, // not initialized if handleHandshakeComplete errored before applyTransportParameters
+	}
+	require.NoError(t, c.handleHandshakeConfirmed(time.Now()))
+}
+
+func TestHandlePacketCoreStopsCoalescedPacketsAfterCloseLocal(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	sph.EXPECT().ReceivedBytes(gomock.Any(), gomock.Any())
+	unpacker := NewMockUnpacker(mockCtrl)
+	unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(nil, errors.New("fatal protocol violation"))
+	// UnpackShortHeader MUST NOT be called for the trailing coalesced 1-RTT packet.
+
+	dcid := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	hdr := &wire.ExtendedHeader{
+		Header: wire.Header{
+			Type:             protocol.PacketTypeHandshake,
+			DestConnectionID: dcid,
+			SrcConnectionID:  protocol.ParseConnectionID([]byte{5, 6, 7, 8}),
+			Length:           4,
+			Version:          protocol.Version1,
+		},
+		PacketNumber:    1,
+		PacketNumberLen: protocol.PacketNumberLen1,
+	}
+	buf, err := hdr.Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	buf = append(buf, 0, 0, 0) // remaining bytes to match Length=4 (1B PN + 3B payload)
+	// Append a coalesced short-header packet with the same DCID.
+	buf = append(buf, 0x40)
+	buf = append(buf, dcid.Bytes()...)
+	buf = append(buf, 0xaa, 0xbb, 0xcc, 0xdd)
+
+	c := &connection{
+		version:           protocol.Version1,
+		srcConnIDLen:      dcid.Len(),
+		perspective:       protocol.PerspectiveClient,
+		sentPacketHandler: sph,
+		unpacker:          unpacker,
+		closeChan:         make(chan closeError, 1),
+		logger:            utils.DefaultLogger,
+	}
+	pktBuf := getPacketBuffer()
+	pktBuf.Data = append(pktBuf.Data[:0], buf...)
+	rp := receivedPacket{
+		data:   pktBuf.Data,
+		buffer: pktBuf,
+	}
+	c.handlePacketCore(rp, false)
+	require.True(t, c.closing.Load())
 }
 
 func TestServerRejectsShortDCIDWithInvalidOrNonRetryToken(t *testing.T) {

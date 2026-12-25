@@ -80,8 +80,38 @@ func (r *infiniteReader) Read(p []byte) (int, error) {
 
 func (r *infiniteReader) Close() error { return nil }
 
+type exactEOFReader struct {
+	data    []byte
+	eofSeen bool
+}
+
+func (r *exactEOFReader) Read(p []byte) (int, error) {
+	if r.eofSeen {
+		panic("Read called again after io.EOF")
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		r.eofSeen = true
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (r *exactEOFReader) Close() error { return nil }
+
 func TestSendRequestBodyShortBodyDoesNotReadAfterEOFAndOverlongIsBounded(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
+
+	t.Run("exact body returning data and EOF together", func(t *testing.T) {
+		qstr := mockquic.NewMockStream(mockCtrl)
+		qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) { return len(p), nil }).AnyTimes()
+
+		cc := &ClientConn{}
+		hstr := &stream{Stream: qstr}
+		err := cc.sendRequestBody(hstr, &exactEOFReader{data: []byte("hello")}, 5)
+		require.NoError(t, err)
+	})
 
 	t.Run("short body", func(t *testing.T) {
 		qstr := mockquic.NewMockStream(mockCtrl)
@@ -296,4 +326,52 @@ func TestTransportSharedDialSurvivesFirstRequestCancel(t *testing.T) {
 	require.NoError(t, <-err2Ch)
 	require.Equal(t, int32(1), dialCount.Load())
 	wg.Wait()
+}
+
+func TestTransportClosesDialedConnWhenEvictedDuringDial(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	conn := mockquic.NewMockEarlyConnection(mockCtrl)
+	closed := make(chan struct{})
+	conn.EXPECT().CloseWithError(quic.ApplicationErrorCode(0), "").DoAndReturn(func(quic.ApplicationErrorCode, string) error {
+		close(closed)
+		return nil
+	})
+
+	dialStarted := make(chan struct{})
+	finishDial := make(chan struct{})
+	tr := &Transport{
+		Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (quic.EarlyConnection, error) {
+			close(dialStarted)
+			// Simulate dial finishing right after ctx was canceled (e.g. QUIC
+			// handshake completed just before cancel took effect).
+			<-finishDial
+			return conn, nil
+		},
+		newClientConn: func(quic.EarlyConnection) clientConn {
+			return NewMockClientConn(mockCtrl)
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := mustNewRequest(http.MethodGet, "https://evict-race.example.com/", nil).WithContext(ctx)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := tr.RoundTrip(req)
+		errCh <- err
+	}()
+	<-dialStarted
+
+	// Cancel the sole waiter so releaseUseCount evicts the in-flight entry.
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+
+	// Now let dial return a non-nil conn: the dial goroutine must detect eviction
+	// and close the conn instead of leaking it.
+	close(finishDial)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("evicted dialed connection was leaked instead of closed")
+	}
 }

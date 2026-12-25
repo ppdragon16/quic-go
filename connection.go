@@ -165,6 +165,7 @@ type connection struct {
 	sendingScheduled chan struct{}
 
 	closeOnce sync.Once
+	closing   atomic.Bool
 	// closeChan is used to notify the run loop that it should terminate
 	closeChan chan closeError
 
@@ -958,7 +959,7 @@ func (s *connection) handleHandshakeConfirmed(now time.Time) error {
 	s.handshakeConfirmed = true
 	s.cryptoStreamHandler.SetHandshakeConfirmed()
 
-	if !s.config.DisablePathMTUDiscovery && s.conn.capabilities().DF {
+	if !s.config.DisablePathMTUDiscovery && s.conn.capabilities().DF && s.mtuDiscoverer != nil {
 		s.mtuDiscoverer.Start(now)
 	}
 	return nil
@@ -1052,6 +1053,9 @@ func (s *connection) handlePacketCore(rp receivedPacket, deferRelease bool) (boo
 
 			if wasProcessed := s.handleLongHeaderPacket(p, hdr); wasProcessed {
 				processed = true
+			}
+			if s.closing.Load() {
+				break
 			}
 			data = rest
 		} else {
@@ -1824,6 +1828,7 @@ func (s *connection) handleDatagramFrame(f *wire.DatagramFrame) error {
 // closeLocal closes the connection and send a CONNECTION_CLOSE containing the error
 func (s *connection) closeLocal(e error) {
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
 		if e == nil {
 			s.logger.Infof("Closing connection.")
 		} else {
@@ -1841,6 +1846,7 @@ func (s *connection) destroy(e error) {
 
 func (s *connection) destroyImpl(e error) {
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
 		switch {
 		case e == nil:
 			// destroy(nil) is the dial-cancellation path (DialAddr's ctx
@@ -1866,6 +1872,7 @@ func isTimeoutError(e error) bool {
 
 func (s *connection) closeRemote(e error) {
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
 		s.logger.Errorf("Peer closed connection with error: %s", e)
 		s.closeChan <- closeError{err: e, immediate: true, remote: true}
 	})

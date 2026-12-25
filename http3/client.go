@@ -293,11 +293,14 @@ type cancelingReader struct {
 	r        io.Reader
 	str      Stream
 	canceled bool
+	eof      bool
 }
 
 func (r *cancelingReader) Read(b []byte) (int, error) {
 	n, err := r.r.Read(b)
-	if err != nil && err != io.EOF {
+	if err == io.EOF {
+		r.eof = true
+	} else if err != nil {
 		r.canceled = true
 		r.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 	}
@@ -335,6 +338,9 @@ func (c *ClientConn) sendRequestBody(str Stream, body io.ReadCloser, contentLeng
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		}
 		return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
+	}
+	if sr.eof {
+		return nil
 	}
 	// Probe at most 1 extra byte to detect bodies longer than Content-Length
 	// without hanging on unbounded readers or reading past EOF on short bodies.
