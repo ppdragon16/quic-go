@@ -64,6 +64,10 @@ func (r *body) Read(b []byte) (int, error) {
 	if err := r.checkContentLengthViolation(); err != nil {
 		return n, err
 	}
+	if errors.Is(err, io.EOF) && r.hasContentLength && r.remainingContentLength > 0 {
+		r.str.CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, maybeReplaceError(err)
 }
 

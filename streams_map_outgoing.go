@@ -231,8 +231,10 @@ func (m *outgoingStreamsMap[T]) unblockOpenSync() {
 	for qp := m.lowestInQueue; qp <= m.highestInQueue; qp++ {
 		c, ok := m.openQueue[qp]
 		if !ok { // entry was deleted because the context was canceled
+			m.lowestInQueue = qp + 1
 			continue
 		}
+		m.lowestInQueue = qp
 		// unblockOpenSync is called both from OpenStreamSync and from SetMaxStream.
 		// It's sufficient to only unblock OpenStreamSync once.
 		select {

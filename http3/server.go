@@ -814,6 +814,10 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
 
+	if r.writeBroken || !r.headerWritten {
+		str.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
+		return
+	}
 	str.Close()
 }
 

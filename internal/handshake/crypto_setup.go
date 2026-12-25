@@ -55,8 +55,9 @@ type cryptoSetup struct {
 	initialOpener LongHeaderOpener
 	initialSealer LongHeaderSealer
 
-	handshakeOpener LongHeaderOpener
-	handshakeSealer LongHeaderSealer
+	handshakeOpener    LongHeaderOpener
+	handshakeSealer    LongHeaderSealer
+	handshakeConfirmed bool
 
 	used0RTT atomic.Bool
 
@@ -537,9 +538,10 @@ func (h *cryptoSetup) handshakeComplete() {
 
 func (h *cryptoSetup) SetHandshakeConfirmed() {
 	h.aead.SetHandshakeConfirmed()
+	h.handshakeConfirmed = true
 	// drop Handshake keys
 	var dropped bool
-	if h.handshakeOpener != nil {
+	if h.handshakeOpener != nil || h.handshakeSealer != nil {
 		h.handshakeOpener = nil
 		h.handshakeSealer = nil
 		dropped = true
@@ -565,7 +567,7 @@ func (h *cryptoSetup) Get0RTTSealer() (LongHeaderSealer, error) {
 
 func (h *cryptoSetup) GetHandshakeSealer() (LongHeaderSealer, error) {
 	if h.handshakeSealer == nil {
-		if h.initialSealer == nil {
+		if h.handshakeConfirmed || h.initialSealer == nil {
 			return nil, ErrKeysDropped
 		}
 		return nil, ErrKeysNotYetAvailable
@@ -600,11 +602,10 @@ func (h *cryptoSetup) Get0RTTOpener() (LongHeaderOpener, error) {
 
 func (h *cryptoSetup) GetHandshakeOpener() (LongHeaderOpener, error) {
 	if h.handshakeOpener == nil {
-		if h.initialOpener != nil {
-			return nil, ErrKeysNotYetAvailable
+		if h.handshakeConfirmed || h.initialOpener == nil {
+			return nil, ErrKeysDropped
 		}
-		// if the initial opener is also not available, the keys were already dropped
-		return nil, ErrKeysDropped
+		return nil, ErrKeysNotYetAvailable
 	}
 	return h.handshakeOpener, nil
 }

@@ -290,13 +290,15 @@ func (c *ClientConn) roundTrip(req *http.Request, onBodyDone func()) (*http.Resp
 // cancelingReader reads from the io.Reader.
 // It cancels writing on the stream if any error other than io.EOF occurs.
 type cancelingReader struct {
-	r   io.Reader
-	str Stream
+	r        io.Reader
+	str      Stream
+	canceled bool
 }
 
 func (r *cancelingReader) Read(b []byte) (int, error) {
 	n, err := r.r.Read(b)
 	if err != nil && err != io.EOF {
+		r.canceled = true
 		r.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 	}
 	return n, err
@@ -314,19 +316,27 @@ func (c *ClientConn) sendRequestBody(str Stream, body io.ReadCloser, contentLeng
 	sr := &cancelingReader{str: str, r: body}
 	if contentLength == -1 {
 		_, err := io.CopyBuffer(str, sr, buf)
+		if err != nil && !sr.canceled {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
 		return err
 	}
 
 	// make sure we don't send more bytes than the content length
 	n, err := io.CopyBuffer(str, io.LimitReader(sr, contentLength), buf)
 	if err != nil {
+		if !sr.canceled {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
 		return err
 	}
 	var extra int64
 	extra, err = io.CopyBuffer(io.Discard, sr, buf)
 	n += extra
-	if n > contentLength {
-		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+	if n != contentLength {
+		if !sr.canceled {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
 		return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
 	}
 	return err

@@ -103,7 +103,10 @@ func (s *stream) Read(b []byte) (int, error) {
 					}
 					continue
 				}
-				return 0, s.parseTrailer(s.Stream, f.Length)
+				if err := s.parseTrailer(s.Stream, f.Length); err != nil {
+					return 0, err
+				}
+				continue
 			default:
 				s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 				// parseNextFrame skips over unknown frame types
@@ -186,6 +189,7 @@ type requestStream struct {
 	sentRequest   bool
 	requestedGzip bool
 	isConnect     bool
+	isHead        bool
 	firstByte     bool
 }
 
@@ -229,6 +233,7 @@ func (s *requestStream) SendRequestHeader(req *http.Request) error {
 		s.requestedGzip = true
 	}
 	s.isConnect = req.Method == http.MethodConnect
+	s.isHead = req.Method == http.MethodHead
 	s.sentRequest = true
 	return s.requestWriter.WriteRequestHeader(s.Stream, req, s.requestedGzip)
 }
@@ -303,7 +308,12 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 
 	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
 	// See section 4.1.2 of RFC 9114.
-	respBody := newResponseBody(s.stream, res.ContentLength, s.reqDone)
+	// HEAD and bodyless status codes (1xx, 204, 304) carry no body even when Content-Length > 0.
+	bodyContentLength := res.ContentLength
+	if s.isHead || !bodyAllowedForStatus(res.StatusCode) {
+		bodyContentLength = 0
+	}
+	respBody := newResponseBody(s.stream, bodyContentLength, s.reqDone)
 	respBody.onReqDone = s.onReqDone
 
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.

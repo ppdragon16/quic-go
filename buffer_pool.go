@@ -615,7 +615,7 @@ type PoolStats struct {
 // HitRate is the overall reuse efficiency: the fraction of get() calls served
 // by a pooled object instead of a fresh allocation.
 func (s PoolStats) HitRate() float64 {
-	if s.Gets == 0 {
+	if s.Gets == 0 || s.Alloc >= s.Gets {
 		return 0
 	}
 	return float64(s.Gets-s.Alloc) / float64(s.Gets)
@@ -634,10 +634,15 @@ func (s PoolStats) RingHitRate() float64 {
 // put back (Gets - Puts). A leak shows up as this value growing monotonically
 // while traffic stays flat.
 func (s PoolStats) InFlight() uint64 {
+	if s.Puts >= s.Gets {
+		return 0
+	}
 	return s.Gets - s.Puts
 }
 
 // stats snapshots one ring pool across all shards.
+// Uses two passes (puts/alloc first, gets second) so cross-shard concurrent
+// get->put pairs preserve Gets >= Puts and Gets >= Alloc without underflow.
 func (p *ringPool[T]) stats() PoolStats {
 	st := PoolStats{ByteSize: p.byteSize}
 	for i := range p.shards {
@@ -645,7 +650,6 @@ func (p *ringPool[T]) stats() PoolStats {
 		s.mu.Lock()
 		n := s.n
 		s.mu.Unlock()
-		st.Gets += s.gets.Load()
 		st.Puts += s.puts.Load()
 		st.RingHit += s.ringHit.Load()
 		st.PoolHit += s.poolHit.Load()
@@ -653,6 +657,9 @@ func (p *ringPool[T]) stats() PoolStats {
 		st.Demoted += s.demoted.Load()
 		st.Occupancy += n
 		st.Max += len(s.buf)
+	}
+	for i := range p.shards {
+		st.Gets += p.shards[i].gets.Load()
 	}
 	return st
 }

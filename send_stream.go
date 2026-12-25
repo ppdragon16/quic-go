@@ -535,7 +535,7 @@ func (s *sendStream) CancelWrite(errorCode StreamErrorCode) {
 // This is useful to prevent the retransmission of outstanding stream data.
 func (s *sendStream) cancelWrite(errorCode qerr.StreamErrorCode, remote bool) {
 	s.mutex.Lock()
-	if s.closedForShutdown {
+	if s.closedForShutdown || s.completed {
 		s.mutex.Unlock()
 		return
 	}

@@ -130,10 +130,16 @@ func (h *connIDManager) addConnectionID(seq uint64, connID protocol.ConnectionID
 	for el := h.queue.Front(); el != nil; el = el.Next() {
 		if el.Value.SequenceNumber == seq {
 			if el.Value.ConnectionID != connID {
-				return fmt.Errorf("received conflicting connection IDs for sequence number %d", seq)
+				return &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: fmt.Sprintf("received conflicting connection IDs for sequence number %d", seq),
+				}
 			}
 			if el.Value.StatelessResetToken != resetToken {
-				return fmt.Errorf("received conflicting stateless reset tokens for sequence number %d", seq)
+				return &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: fmt.Sprintf("received conflicting stateless reset tokens for sequence number %d", seq),
+				}
 			}
 			break
 		}

@@ -906,6 +906,11 @@ func (s *connection) handleHandshakeComplete(now time.Time) error {
 }
 
 func (s *connection) handleHandshakeConfirmed(now time.Time) error {
+	if !s.droppedInitialKeys {
+		if err := s.dropEncryptionLevel(protocol.EncryptionInitial, now); err != nil {
+			return err
+		}
+	}
 	if err := s.dropEncryptionLevel(protocol.EncryptionHandshake, now); err != nil {
 		return err
 	}
@@ -2065,9 +2070,14 @@ func (s *connection) applyTransportParameters() {
 	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
 		maxPacketSize = params.MaxUDPPayloadSize
 	}
+	initialPacketSize := protocol.ByteCount(s.config.InitialPacketSize)
+	startPacketSize := min(initialPacketSize, maxPacketSize)
+	if startPacketSize < initialPacketSize {
+		s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(startPacketSize)))
+	}
 	s.mtuDiscoverer = newMTUDiscoverer(
 		s.rttStats,
-		protocol.ByteCount(s.config.InitialPacketSize),
+		startPacketSize,
 		maxPacketSize,
 		s.onMTUIncreased,
 		s.tracer,
@@ -2604,7 +2614,11 @@ func (s *connection) scheduleSending() {
 // It returns true if the packet was queued (retaining p.buffer), or false if it was dropped.
 func (s *connection) tryQueueingUndecryptablePacket(p receivedPacket, pt logging.PacketType) bool {
 	if s.handshakeComplete {
-		panic("shouldn't queue undecryptable packets after handshake completion")
+		// Defense-in-depth: never panic on late/unexpected packets after handshake completion.
+		if s.tracer != nil && s.tracer.DroppedPacket != nil {
+			s.tracer.DroppedPacket(pt, protocol.InvalidPacketNumber, p.Size(), logging.PacketDropKeyUnavailable)
+		}
+		return false
 	}
 	if len(s.undecryptablePackets)+1 > protocol.MaxUndecryptablePackets {
 		if s.tracer != nil && s.tracer.DroppedPacket != nil {

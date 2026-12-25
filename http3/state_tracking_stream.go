@@ -132,20 +132,24 @@ func (s *stateTrackingStream) ReadByte() (byte, error) {
 		b, err = br.ReadByte()
 	} else {
 		var buf [1]byte
-		var n int
-		err = io.ErrNoProgress
+		gotByte := false
 		for range 100 {
-			n, err = s.Stream.Read(buf[:])
+			n, rerr := s.Stream.Read(buf[:])
 			if n > 0 {
 				b = buf[0]
-				if err == io.EOF {
-					err = nil
+				gotByte = true
+				if rerr != io.EOF {
+					err = rerr
 				}
 				break
 			}
-			if err != nil {
+			if rerr != nil {
+				err = rerr
 				break
 			}
+		}
+		if !gotByte && err == nil {
+			err = io.ErrNoProgress
 		}
 	}
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {

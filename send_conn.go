@@ -136,7 +136,7 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	// (golang/go#63322) and retries once. Calling WritePacket directly
 	// turned that workaround into dead code.
 	err := c.writePacket(p, rem, oob, gsoSize, ecn)
-	if err != nil && gsoSize > 0 && isGSOError(err) {
+	if err != nil && gsoSize > 0 && len(p) > int(gsoSize) && isGSOError(err) {
 		// disable GSO for future calls
 		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
@@ -234,7 +234,7 @@ func (c *sconn) WriteBatch(entries []queueEntry) error {
 			i++
 			continue
 		}
-		if i < len(entries) && entries[i].gsoSize > 0 && isGSOError(err) {
+		if i < len(entries) && entries[i].gsoSize > 0 && len(entries[i].buf.Data) > int(entries[i].gsoSize) && isGSOError(err) {
 			c.gotGSOError.Store(true)
 			if c.logger.Debug() {
 				var addr net.Addr

@@ -975,7 +975,7 @@ func (p *packetPacker) composeNextPacket(
 	if hasRetransmission {
 		for {
 			remainingLen := maxFrameSize - pl.length
-			if remainingLen < protocol.MinStreamFrameSize {
+			if remainingLen == 0 {
 				break
 			}
 			f := p.retransmissionQueue.GetAppDataFrame(remainingLen, v)
