@@ -484,56 +484,74 @@ func (h *sentPacketHandler) GetLowestPacketNotConfirmedAcked() protocol.PacketNu
 func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encLevel protocol.EncryptionLevel) ([]*packet, error) {
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	h.ackedPackets = h.ackedPackets[:0]
-	ackRangeIndex := 0
 	lowestAcked := ack.LowestAcked()
 	largestAcked := ack.LargestAcked()
-	hasMissingRanges := ack.HasMissingRanges()
 
 	var err error
 	hist := &pnSpace.history
+	var firstPN protocol.PacketNumber
 	if hist.length > 0 {
-		firstPN := hist.ring[hist.head].PacketNumber
+		firstPN = hist.ring[hist.head].PacketNumber
 		if largestAcked >= firstPN {
-			start := 0
-			if lowestAcked > firstPN {
-				start = int(lowestAcked - firstPN)
-			}
-			end := hist.length
-			if maxIdx := int(largestAcked-firstPN) + 1; maxIdx < end {
-				end = maxIdx
-			}
 			ring := hist.ring
 			head := hist.head
 			mask := len(ring) - 1
-			for i := start; i < end; i++ {
-				p := ring[(head+i)&mask]
-				if p == nil {
-					continue
+			if !ack.HasMissingRanges() {
+				start := 0
+				if lowestAcked > firstPN {
+					start = int(lowestAcked - firstPN)
 				}
-				if hasMissingRanges {
-					ackRange := ack.AckRanges[len(ack.AckRanges)-1-ackRangeIndex]
-
-					for p.PacketNumber > ackRange.Largest && ackRangeIndex < len(ack.AckRanges)-1 {
-						ackRangeIndex++
-						ackRange = ack.AckRanges[len(ack.AckRanges)-1-ackRangeIndex]
-					}
-
-					if p.PacketNumber < ackRange.Smallest { // packet not contained in ACK range
+				end := hist.length
+				if maxIdx := int(largestAcked-firstPN) + 1; maxIdx < end {
+					end = maxIdx
+				}
+				for i := start; i < end; i++ {
+					p := ring[(head+i)&mask]
+					if p == nil {
 						continue
 					}
-					if p.PacketNumber > ackRange.Largest {
-						err = fmt.Errorf("BUG: ackhandler would have acked wrong packet %d, while evaluating range %d -> %d", p.PacketNumber, ackRange.Smallest, ackRange.Largest)
+					if p.skippedPacket {
+						err = &qerr.TransportError{
+							ErrorCode:    qerr.ProtocolViolation,
+							ErrorMessage: fmt.Sprintf("received an ACK for skipped packet number: %d (%s)", p.PacketNumber, encLevel),
+						}
 						break
 					}
+					h.ackedPackets = append(h.ackedPackets, p)
 				}
-				if p.skippedPacket {
-					err = &qerr.TransportError{
-						ErrorCode:    qerr.ProtocolViolation,
-						ErrorMessage: fmt.Sprintf("received an ACK for skipped packet number: %d (%s)", p.PacketNumber, encLevel),
+			} else {
+			rangeLoop:
+				for rIdx := len(ack.AckRanges) - 1; rIdx >= 0; rIdx-- {
+					ackRange := ack.AckRanges[rIdx]
+					if ackRange.Largest < firstPN {
+						continue
 					}
-					break
+					rStart := 0
+					if ackRange.Smallest > firstPN {
+						rStart = int(ackRange.Smallest - firstPN)
+					}
+					if rStart >= hist.length {
+						break
+					}
+					rEnd := hist.length
+					if maxIdx := int(ackRange.Largest-firstPN) + 1; maxIdx < rEnd {
+						rEnd = maxIdx
+					}
+					for i := rStart; i < rEnd; i++ {
+						p := ring[(head+i)&mask]
+						if p == nil {
+							continue
+						}
+						if p.skippedPacket {
+							err = &qerr.TransportError{
+								ErrorCode:    qerr.ProtocolViolation,
+								ErrorMessage: fmt.Sprintf("received an ACK for skipped packet number: %d (%s)", p.PacketNumber, encLevel),
+							}
+							break rangeLoop
+						}
+						h.ackedPackets = append(h.ackedPackets, p)
+					}
 				}
-				h.ackedPackets = append(h.ackedPackets, p)
 			}
 		}
 	}
@@ -548,6 +566,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 	var (
 		batchHandler StreamFrameBatchAckHandler
 		batchCount   int
+		needCleanup  bool
 	)
 	flushStreamAckBatch := func() {
 		if batchCount > 0 {
@@ -583,13 +602,23 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 				f.Handler.OnAcked(f.Frame)
 			}
 		}
-		if err := pnSpace.history.Remove(p.PacketNumber); err != nil {
+		touchedHead, rmErr := hist.removeBatchPacket(firstPN, p.PacketNumber)
+		if rmErr != nil {
+			if needCleanup {
+				hist.cleanupStart()
+			}
 			flushStreamAckBatch()
-			return nil, err
+			return nil, rmErr
+		}
+		if touchedHead {
+			needCleanup = true
 		}
 		if h.tracer != nil && h.tracer.AcknowledgedPacket != nil {
 			h.tracer.AcknowledgedPacket(encLevel, p.PacketNumber)
 		}
+	}
+	if needCleanup {
+		hist.cleanupStart()
 	}
 	flushStreamAckBatch()
 

@@ -171,9 +171,10 @@ func (f *framer) Append(
 						streamFrames = ackhandler.GetStreamFrames()
 					}
 					streamFrames = append(streamFrames, sf)
-					maxLen -= sf.Frame.Length(v)
+					frameLen := sf.Frame.Length(v)
+					maxLen -= frameLen
 					lastFrame = sf
-					streamFrameLen += sf.Frame.Length(v)
+					streamFrameLen += frameLen
 				}
 				// If the stream just became blocked on stream flow control, attempt to pack the
 				// STREAM_DATA_BLOCKED into the same packet.
@@ -229,11 +230,10 @@ func (f *framer) Append(
 		f.QueueControlFrame(deferredDataBlocked)
 	}
 
-	if lastFrame.Frame != nil {
-		// account for the smaller size of the last STREAM frame
-		streamFrameLen -= lastFrame.Frame.Length(v)
+	if lastFrame.Frame != nil && lastFrame.Frame.DataLenPresent {
+		// account for the smaller size of the last STREAM frame (omitting the length varint)
+		streamFrameLen -= protocol.ByteCount(quicvarint.Len(uint64(len(lastFrame.Frame.Data))))
 		lastFrame.Frame.DataLenPresent = false
-		streamFrameLen += lastFrame.Frame.Length(v)
 	}
 
 	return frames, streamFrames, controlFrameLen + streamFrameLen

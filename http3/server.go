@@ -744,7 +744,12 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	req = req.WithContext(ctx)
 	stopCancel := context.AfterFunc(str.Context(), cancel)
 
-	r := newResponseWriter(hstr, conn, req.Method == http.MethodHead, s.Logger)
+	r := acquireResponseWriter(hstr, conn, req.Method == http.MethodHead, s.Logger)
+	defer func() {
+		if !r.wasStreamHijacked() {
+			releaseResponseWriter(r)
+		}
+	}()
 	handler := s.Handler
 	if handler == nil {
 		handler = http.DefaultServeMux

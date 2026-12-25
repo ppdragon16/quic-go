@@ -56,6 +56,7 @@ type connection struct {
 
 	streamMx        sync.Mutex
 	streams         map[protocol.StreamID]*datagrammer
+	activeStreams   int
 	datagramRecvErr error
 
 	settings         *Settings
@@ -141,7 +142,9 @@ func newConnection(
 		enableDatagrams:  enableDatagrams,
 		decoder:          qpack.NewDecoder(),
 		receivedSettings: make(chan struct{}),
-		streams:          make(map[protocol.StreamID]*datagrammer),
+	}
+	if enableDatagrams {
+		c.streams = make(map[protocol.StreamID]*datagrammer)
 	}
 	if idleTimeout > 0 {
 		gen := c.idleTimerGen
@@ -152,7 +155,7 @@ func newConnection(
 
 func (c *connection) onIdleTimer(gen uint64) {
 	c.streamMx.Lock()
-	if c.closed || len(c.streams) > 0 || c.idleTimerGen != gen {
+	if c.closed || c.activeStreams > 0 || c.idleTimerGen != gen {
 		c.streamMx.Unlock()
 		return
 	}
@@ -173,9 +176,15 @@ func (c *connection) stopIdleTimer() {
 
 func (c *connection) clearStream(id quic.StreamID) {
 	c.streamMx.Lock()
-	dg := c.streams[id]
-	delete(c.streams, id)
-	if !c.closed && c.idleTimeout > 0 && len(c.streams) == 0 {
+	var dg *datagrammer
+	if c.streams != nil {
+		dg = c.streams[id]
+		delete(c.streams, id)
+	}
+	if c.activeStreams > 0 {
+		c.activeStreams--
+	}
+	if !c.closed && c.idleTimeout > 0 && c.activeStreams == 0 {
 		if c.idleTimer != nil {
 			c.idleTimer.Stop()
 		}
@@ -201,19 +210,19 @@ func (c *connection) openRequestStream(
 		return nil, err
 	}
 	var datagrams *datagrammer
-	var setter errorSetter
+	qstr := str
 	if c.enableDatagrams {
 		datagrams = c.newStreamDatagrammer(str.StreamID())
-		setter = datagrams
+		c.streamMx.Lock()
+		c.streams[str.StreamID()] = datagrams
+		c.activeStreams++
+		recvErr := c.datagramRecvErr
+		c.streamMx.Unlock()
+		if recvErr != nil {
+			datagrams.SetReceiveError(recvErr)
+		}
+		qstr = newStateTrackingStream(str, c, datagrams)
 	}
-	c.streamMx.Lock()
-	c.streams[str.StreamID()] = datagrams
-	recvErr := c.datagramRecvErr
-	c.streamMx.Unlock()
-	if datagrams != nil && recvErr != nil {
-		datagrams.SetReceiveError(recvErr)
-	}
-	qstr := newStateTrackingStream(str, c, setter)
 	rsp := &http.Response{}
 	hstr := newStream(qstr, c, datagrams, func(r io.Reader, l uint64) error {
 		hdr, err := c.decodeTrailers(r, l, maxHeaderBytes)
@@ -262,17 +271,19 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 		datagrams = c.newStreamDatagrammer(str.StreamID())
 		setter = datagrams
 	}
-	if c.perspective == protocol.PerspectiveServer {
+	if c.perspective == protocol.PerspectiveServer && (c.enableDatagrams || c.idleTimeout > 0) {
 		strID := str.StreamID()
 		c.streamMx.Lock()
-		c.streams[strID] = datagrams
-		recvErr := c.datagramRecvErr
-		if c.idleTimeout > 0 {
-			if len(c.streams) == 1 {
-				c.idleTimerGen++
-				if c.idleTimer != nil {
-					c.idleTimer.Stop()
-				}
+		c.activeStreams++
+		var recvErr error
+		if c.enableDatagrams {
+			c.streams[strID] = datagrams
+			recvErr = c.datagramRecvErr
+		}
+		if c.idleTimeout > 0 && c.activeStreams == 1 {
+			c.idleTimerGen++
+			if c.idleTimer != nil {
+				c.idleTimer.Stop()
 			}
 		}
 		c.streamMx.Unlock()

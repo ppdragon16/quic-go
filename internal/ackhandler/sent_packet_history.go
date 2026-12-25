@@ -168,6 +168,40 @@ func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {
 	return nil
 }
 
+// removeBatchPacket removes pn relative to firstPN (the head packet number captured
+// before a batch removal) without advancing h.head; the caller must invoke
+// cleanupStart once after the batch if any call returned touchedHead == true.
+func (h *sentPacketHistory) removeBatchPacket(firstPN, pn protocol.PacketNumber) (touchedHead bool, err error) {
+	if h.length == 0 || pn < firstPN {
+		return false, fmt.Errorf("packet %d not found in sent packet history", pn)
+	}
+	idx := int(pn - firstPN)
+	if idx >= h.length {
+		return false, fmt.Errorf("packet %d not found in sent packet history", pn)
+	}
+	p := h.at(idx)
+	if p == nil {
+		return false, fmt.Errorf("packet %d not found in sent packet history", pn)
+	}
+	if p.outstanding() {
+		h.numOutstanding--
+		if h.numOutstanding < 0 {
+			panic("negative number of outstanding packets")
+		}
+	}
+	h.setAt(idx, nil)
+	for idx > 0 {
+		idx--
+		sp := h.at(idx)
+		if sp == nil || !sp.skippedPacket {
+			break
+		}
+		h.setAt(idx, nil)
+		putPacket(sp)
+	}
+	return idx == 0, nil
+}
+
 // getIndex gets the logical index of packet p in the ring.
 func (h *sentPacketHistory) getIndex(p protocol.PacketNumber) (int, bool) {
 	if h.length == 0 {

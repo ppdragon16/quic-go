@@ -436,7 +436,7 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 		return nil, err
 	}
 	// concatenate cookie headers, see https://tools.ietf.org/html/rfc6265#section-5.4
-	if len(hdr.Headers["Cookie"]) > 0 {
+	if len(hdr.Headers["Cookie"]) > 1 {
 		hdr.Headers.Set("Cookie", strings.Join(hdr.Headers["Cookie"], "; "))
 	}
 

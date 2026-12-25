@@ -96,6 +96,66 @@ var (
 	_ HTTPStreamer        = &responseWriter{}
 )
 
+const maxPooledResponseBufCap = 16 << 10
+
+var responseWriterPool = sync.Pool{
+	New: func() any {
+		return &responseWriter{
+			header:     make(http.Header, 8),
+			contentLen: -1,
+		}
+	},
+}
+
+func acquireResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
+	w := responseWriterPool.Get().(*responseWriter)
+	w.str = str
+	w.conn = conn
+	w.contentLen = -1
+	w.isHead = isHead
+	w.logger = logger
+	return w
+}
+
+func releaseResponseWriter(w *responseWriter) {
+	w.str = nil
+	w.conn = nil
+	w.logger = nil
+	w.writeErr = nil
+	w.status = 0
+	w.contentLen = -1
+	w.numWritten = 0
+	w.headerComplete = false
+	w.headerWritten = false
+	w.isHead = false
+	w.trailerWritten = false
+	w.writeBroken = false
+	w.hijacked = false
+	if len(w.header) > 64 {
+		w.header = make(http.Header, 8)
+	} else {
+		clear(w.header)
+	}
+	if w.trailers != nil {
+		if len(w.trailers) > 16 {
+			w.trailers = nil
+		} else {
+			clear(w.trailers)
+		}
+	}
+	if cap(w.smallResponseBuf) > maxSmallResponseSize {
+		w.smallResponseBuf = nil
+	} else {
+		w.smallResponseBuf = w.smallResponseBuf[:0]
+	}
+	if cap(w.buf) > maxPooledResponseBufCap {
+		w.buf = nil
+	} else {
+		w.buf = w.buf[:0]
+	}
+	responseWriterPool.Put(w)
+}
+
 func newResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
 	return &responseWriter{
 		str:        str,

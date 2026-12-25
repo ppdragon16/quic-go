@@ -84,20 +84,6 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		}
 	}
 
-	// Check for any invalid headers and return an error before we
-	// potentially pollute our hpack state. (We want to be able to
-	// continue to reuse the hpack encoder for future requests)
-	for k, vv := range req.Header {
-		if !httpguts.ValidHeaderFieldName(k) {
-			return fmt.Errorf("invalid HTTP header name %q", k)
-		}
-		for _, v := range vv {
-			if !httpguts.ValidHeaderFieldValue(v) {
-				return fmt.Errorf("invalid HTTP header value %q for header %q", v, k)
-			}
-		}
-	}
-
 	method := req.Method
 	if method == "" {
 		method = http.MethodGet
@@ -129,8 +115,19 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		writeField("trailer", trailers)
 	}
 
+	// Validate and encode headers in a single pass. enc writes into a pooled
+	// static-only QPACK buffer discarded on error, so returning early never
+	// pollutes shared encoder state.
 	var didUA bool
 	for k, vv := range req.Header {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Errorf("invalid HTTP header name %q", k)
+		}
+		for _, v := range vv {
+			if !httpguts.ValidHeaderFieldValue(v) {
+				return fmt.Errorf("invalid HTTP header value %q for header %q", v, k)
+			}
+		}
 		lowerK := lowerHeaderName(k)
 		switch lowerK {
 		case "host", "content-length":

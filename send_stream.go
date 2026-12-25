@@ -41,6 +41,7 @@ type sendStream struct {
 
 	numOutstandingFrames int64 // outstanding STREAM and RESET_STREAM frames
 	retransmissionQueue  []*wire.StreamFrame
+	retransHead          int
 
 	ctx       context.Context
 	ctxCancel context.CancelCauseFunc
@@ -332,7 +333,7 @@ func (s *sendStream) popNewOrRetransmittedStreamFrame(maxBytes protocol.ByteCoun
 		return nil, nil, false
 	}
 
-	if len(s.retransmissionQueue) > 0 {
+	if s.retransHead < len(s.retransmissionQueue) {
 		f, hasMoreRetransmissions := s.maybeGetRetransmission(maxBytes, v)
 		if f != nil || hasMoreRetransmissions {
 			if f == nil {
@@ -440,17 +441,19 @@ func (s *sendStream) popNewStreamFrameWithoutBuffer(f *wire.StreamFrame, maxByte
 }
 
 func (s *sendStream) maybeGetRetransmission(maxBytes protocol.ByteCount, v protocol.Version) (*wire.StreamFrame, bool /* has more retransmissions */) {
-	f := s.retransmissionQueue[0]
+	f := s.retransmissionQueue[s.retransHead]
 	newFrame, needsSplit := f.MaybeSplitOffFrame(maxBytes, v)
 	if needsSplit {
 		return newFrame, true
 	}
-	// Compact to the front instead of reslicing with [1:], so the backing
-	// array keeps its capacity and OnLost's append doesn't reallocate.
-	copy(s.retransmissionQueue, s.retransmissionQueue[1:])
-	clear(s.retransmissionQueue[len(s.retransmissionQueue)-1:])
-	s.retransmissionQueue = s.retransmissionQueue[:len(s.retransmissionQueue)-1]
-	return f, len(s.retransmissionQueue) > 0
+	s.retransmissionQueue[s.retransHead] = nil
+	s.retransHead++
+	if s.retransHead == len(s.retransmissionQueue) {
+		s.retransmissionQueue = s.retransmissionQueue[:0]
+		s.retransHead = 0
+		return f, false
+	}
+	return f, true
 }
 
 func (s *sendStream) hasData() bool {
@@ -480,7 +483,7 @@ func (s *sendStream) isNewlyCompleted() bool {
 		return false
 	}
 	// We need to keep the stream around until all frames have been sent and acknowledged.
-	if s.numOutstandingFrames > 0 || len(s.retransmissionQueue) > 0 || s.queuedResetStreamFrame != nil {
+	if s.numOutstandingFrames > 0 || s.retransHead < len(s.retransmissionQueue) || s.queuedResetStreamFrame != nil {
 		return false
 	}
 	// The stream is completed if we sent the FIN.
@@ -653,10 +656,12 @@ func (s *sendStream) releaseOwnedBuffers() {
 		s.nextFrame.PutBack()
 		s.nextFrame = nil
 	}
-	for _, f := range s.retransmissionQueue {
-		f.PutBack()
+	for i := s.retransHead; i < len(s.retransmissionQueue); i++ {
+		s.retransmissionQueue[i].PutBack()
+		s.retransmissionQueue[i] = nil
 	}
 	s.retransmissionQueue = nil
+	s.retransHead = 0
 }
 
 // signalWrite performs a non-blocking send on the writeChan.
@@ -715,6 +720,12 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		return
 	}
 	sf.DataLenPresent = true
+	if s.retransHead > 0 && len(s.retransmissionQueue) == cap(s.retransmissionQueue) && s.retransHead >= len(s.retransmissionQueue)/2 {
+		n := copy(s.retransmissionQueue, s.retransmissionQueue[s.retransHead:])
+		clear(s.retransmissionQueue[n:])
+		s.retransmissionQueue = s.retransmissionQueue[:n]
+		s.retransHead = 0
+	}
 	s.retransmissionQueue = append(s.retransmissionQueue, sf)
 	s.numOutstandingFrames--
 	if s.numOutstandingFrames < 0 {

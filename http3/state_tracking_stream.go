@@ -10,7 +10,10 @@ import (
 	"github.com/daeuniverse/quic-go"
 )
 
-var _ quic.Stream = &stateTrackingStream{}
+var (
+	_                      quic.Stream = &stateTrackingStream{}
+	errWriteOnClosedStream             = errors.New("write on closed stream")
+)
 
 // stateTrackingStream is an implementation of quic.Stream that delegates
 // to an underlying stream
@@ -92,7 +95,7 @@ func (s *stateTrackingStream) Close() error {
 	if s.stopAfterFunc != nil {
 		s.stopAfterFunc()
 	}
-	s.closeSend(errors.New("write on closed stream"))
+	s.closeSend(errWriteOnClosedStream)
 	return s.Stream.Close()
 }
 
