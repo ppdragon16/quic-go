@@ -48,16 +48,18 @@ func populateConfig(config *Config) *Config {
 		versions = protocol.SupportedVersions
 	}
 	handshakeIdleTimeout := protocol.DefaultHandshakeIdleTimeout
-	if config.HandshakeIdleTimeout != 0 {
+	if config.HandshakeIdleTimeout > 0 {
 		handshakeIdleTimeout = config.HandshakeIdleTimeout
 	}
 	idleTimeout := protocol.DefaultIdleTimeout
-	if config.MaxIdleTimeout != 0 {
+	if config.MaxIdleTimeout > 0 {
 		idleTimeout = config.MaxIdleTimeout
 	}
 	initialStreamReceiveWindow := config.InitialStreamReceiveWindow
 	if initialStreamReceiveWindow == 0 {
 		initialStreamReceiveWindow = protocol.DefaultInitialMaxStreamData
+	} else if initialStreamReceiveWindow > quicvarint.Max {
+		initialStreamReceiveWindow = quicvarint.Max
 	}
 	maxStreamReceiveWindow := config.MaxStreamReceiveWindow
 	if maxStreamReceiveWindow == 0 {
@@ -68,6 +70,8 @@ func populateConfig(config *Config) *Config {
 	initialConnectionReceiveWindow := config.InitialConnectionReceiveWindow
 	if initialConnectionReceiveWindow == 0 {
 		initialConnectionReceiveWindow = protocol.DefaultInitialMaxData
+	} else if initialConnectionReceiveWindow > quicvarint.Max {
+		initialConnectionReceiveWindow = quicvarint.Max
 	}
 	maxConnectionReceiveWindow := config.MaxConnectionReceiveWindow
 	if maxConnectionReceiveWindow == 0 {

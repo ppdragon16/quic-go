@@ -24,6 +24,10 @@ type frameParser struct {
 	qr                  quicvarint.Reader
 	conn                quic.Connection
 	unknownFrameHandler unknownFrameHandlerFunc
+	// dontSkipUnknown returns an unknownFrame instead of discarding unknown
+	// frames. Used for the first frame on the control stream so a peer sending
+	// an unknown frame before SETTINGS triggers H3_MISSING_SETTINGS (RFC 9114 §6.2.1).
+	dontSkipUnknown bool
 
 	// Reusable frame structs and byte counter returned/used by ParseNext to avoid
 	// per-frame heap allocations on the streaming DATA/HEADERS read path. Callers
@@ -86,13 +90,19 @@ func (p *frameParser) ParseNext() (frame, error) {
 		case 0x4:
 			return parseSettingsFrame(p.r, l)
 		case 0x3: // CANCEL_PUSH
+			return &cancelPushFrame{Length: l}, nil
 		case 0x5: // PUSH_PROMISE
+			return &pushPromiseFrame{Length: l}, nil
 		case 0x7:
 			return parseGoAwayFrame(qr, l)
 		case 0xd: // MAX_PUSH_ID
+			return &maxPushIDFrame{Length: l}, nil
 		case 0x2, 0x6, 0x8, 0x9:
 			p.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 			return nil, fmt.Errorf("http3: reserved frame type: %d", t)
+		}
+		if p.dontSkipUnknown {
+			return &unknownFrame{Type: FrameType(t), Length: l}, nil
 		}
 		// skip over unknown frames
 		if _, err := io.CopyN(io.Discard, qr, int64(l)); err != nil {
@@ -105,6 +115,23 @@ func (p *frameParser) ParseNext() (frame, error) {
 }
 
 type dataFrame struct {
+	Length uint64
+}
+
+type cancelPushFrame struct {
+	Length uint64
+}
+
+type pushPromiseFrame struct {
+	Length uint64
+}
+
+type maxPushIDFrame struct {
+	Length uint64
+}
+
+type unknownFrame struct {
+	Type   FrameType
 	Length uint64
 }
 

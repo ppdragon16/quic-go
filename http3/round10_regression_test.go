@@ -229,7 +229,11 @@ func TestReadResponseResetsTrailerAndUncompressedAfter1xx(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 103, res1xx.StatusCode)
 	require.NotNil(t, res1xx.Trailer)
-	require.True(t, res1xx.Uncompressed)
+	// 1xx responses carry no body, so transparent gzip must not activate.
+	require.False(t, res1xx.Uncompressed)
+	// Simulate stale Uncompressed state on the reused Response struct and verify
+	// ReadResponse resets it on the final response.
+	res1xx.Uncompressed = true
 
 	resFinal, err := str.ReadResponse()
 	require.NoError(t, err)

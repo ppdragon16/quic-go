@@ -17,11 +17,19 @@ import (
 type streamError struct {
 	message string
 	nums    []protocol.StreamNum
+	errCode qerr.TransportErrorCode
 }
 
 func (e streamError) Error() string {
 	return e.message
 }
+
+type formattedStreamError struct {
+	message string
+	errCode qerr.TransportErrorCode
+}
+
+func (e formattedStreamError) Error() string { return e.message }
 
 func convertStreamError(err error, stype protocol.StreamType, pers protocol.Perspective) error {
 	strError, ok := err.(streamError)
@@ -32,7 +40,11 @@ func convertStreamError(err error, stype protocol.StreamType, pers protocol.Pers
 	for i, num := range strError.nums {
 		ids[i] = num.StreamID(stype, pers)
 	}
-	return fmt.Errorf(strError.Error(), ids...)
+	msg := fmt.Sprintf(strError.Error(), ids...)
+	if strError.errCode != 0 {
+		return formattedStreamError{message: msg, errCode: strError.errCode}
+	}
+	return errors.New(msg)
 }
 
 type streamOpenErr struct{ error }
@@ -203,7 +215,7 @@ func (m *streamsMap) OpenStream() (Stream, error) {
 		return nil, Err0RTTRejected
 	}
 	str, err := mm.OpenStream()
-	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective)
+	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
 }
 
 func (m *streamsMap) OpenStreamSync(ctx context.Context) (Stream, error) {
@@ -227,7 +239,7 @@ func (m *streamsMap) OpenUniStream() (SendStream, error) {
 		return nil, Err0RTTRejected
 	}
 	str, err := mm.OpenStream()
-	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective)
+	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
 }
 
 func (m *streamsMap) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
@@ -296,8 +308,12 @@ func (m *streamsMap) DeleteStream(id protocol.StreamID) error {
 func (m *streamsMap) GetOrOpenReceiveStream(id protocol.StreamID) (receiveStreamI, error) {
 	str, err := m.getOrOpenReceiveStream(id)
 	if err != nil {
+		errCode := qerr.StreamStateError
+		if fse, ok := err.(formattedStreamError); ok && fse.errCode != 0 {
+			errCode = fse.errCode
+		}
 		return nil, &qerr.TransportError{
-			ErrorCode:    qerr.StreamStateError,
+			ErrorCode:    errCode,
 			ErrorMessage: err.Error(),
 		}
 	}
@@ -313,7 +329,7 @@ func (m *streamsMap) getOrOpenReceiveStream(id protocol.StreamID) (receiveStream
 			return nil, fmt.Errorf("peer attempted to open receive stream %d", id)
 		}
 		str, err := m.incomingUniStreams.GetOrOpenStream(num)
-		return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
+		return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective.Opposite())
 	case protocol.StreamTypeBidi:
 		var str receiveStreamI
 		var err error
@@ -330,8 +346,12 @@ func (m *streamsMap) getOrOpenReceiveStream(id protocol.StreamID) (receiveStream
 func (m *streamsMap) GetOrOpenSendStream(id protocol.StreamID) (sendStreamI, error) {
 	str, err := m.getOrOpenSendStream(id)
 	if err != nil {
+		errCode := qerr.StreamStateError
+		if fse, ok := err.(formattedStreamError); ok && fse.errCode != 0 {
+			errCode = fse.errCode
+		}
 		return nil, &qerr.TransportError{
-			ErrorCode:    qerr.StreamStateError,
+			ErrorCode:    errCode,
 			ErrorMessage: err.Error(),
 		}
 	}

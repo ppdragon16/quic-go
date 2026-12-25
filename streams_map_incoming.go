@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
+	"github.com/daeuniverse/quic-go/internal/qerr"
 	"github.com/daeuniverse/quic-go/internal/wire"
 )
 
@@ -109,6 +110,7 @@ func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, erro
 		return *new(T), streamError{
 			message: "peer tried to open stream %d (current limit: %d)",
 			nums:    []protocol.StreamNum{num, m.maxStream},
+			errCode: qerr.StreamLimitError,
 		}
 	}
 	// if the num is smaller than the highest we accepted

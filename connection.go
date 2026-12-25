@@ -2748,15 +2748,17 @@ func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 	f.DataLenPresent = true
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
-	maxDataLen := f.MaxDataLen(
-		min(params.MaxDatagramFrameSize, protocol.ByteCount(s.maxPayloadSizeEstimate.Load())),
-		s.version,
-	)
+	maxFrameSize := min(params.MaxDatagramFrameSize, protocol.ByteCount(s.maxPayloadSizeEstimate.Load()))
+	maxDataLen := f.MaxDataLen(maxFrameSize, s.version)
 	totalLen := len(prefix) + len(p)
-	if protocol.ByteCount(totalLen) > maxDataLen {
+	if maxFrameSize < 2 || protocol.ByteCount(totalLen) > maxDataLen {
 		wire.PutDatagramFrame(f)
+		errMax := int64(maxDataLen)
+		if maxFrameSize < 2 {
+			errMax = -1
+		}
 		return &DatagramTooLargeError{
-			MaxDataLen: int64(maxDataLen),
+			MaxDataLen: errMax,
 		}
 	}
 	f.Data = quicpool.GetBuffer(totalLen)

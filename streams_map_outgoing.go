@@ -249,6 +249,10 @@ func (m *outgoingStreamsMap[T]) unblockOpenSync() {
 
 func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 	m.mutex.Lock()
+	if m.closeErr != nil {
+		m.mutex.Unlock()
+		return
+	}
 	m.closeErr = err
 	for _, str := range m.streams {
 		str.closeForShutdown(err)
@@ -258,5 +262,6 @@ func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 			close(c)
 		}
 	}
+	clear(m.openQueue)
 	m.mutex.Unlock()
 }

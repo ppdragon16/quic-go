@@ -101,6 +101,18 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 	}
 
 	if f.SequenceNumber == h.activeSequenceNumber {
+		if f.ConnectionID != h.activeConnectionID {
+			return &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: fmt.Sprintf("received conflicting connection IDs for sequence number %d", f.SequenceNumber),
+			}
+		}
+		if h.activeStatelessResetToken != nil && f.StatelessResetToken != *h.activeStatelessResetToken {
+			return &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: fmt.Sprintf("received conflicting stateless reset tokens for sequence number %d", f.SequenceNumber),
+			}
+		}
 		return nil
 	}
 

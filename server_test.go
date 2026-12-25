@@ -265,13 +265,13 @@ var _ = Describe("Server", func() {
 			It("creates a connection when the token is accepted", func() {
 				serv.verifySourceAddress = func(net.Addr) bool { return true }
 				raddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1337}
+				connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 				retryToken, err := serv.tokenGenerator.NewRetryToken(
 					raddr,
 					protocol.ParseConnectionID([]byte{0xde, 0xad, 0xc0, 0xde}),
-					protocol.ParseConnectionID([]byte{0xde, 0xca, 0xfb, 0xad}),
+					connID,
 				)
 				Expect(err).ToNot(HaveOccurred())
-				connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 				hdr := &wire.Header{
 					Type:             protocol.PacketTypeInitial,
 					SrcConnectionID:  protocol.ParseConnectionID([]byte{5, 4, 3, 2, 1}),
@@ -308,7 +308,7 @@ var _ = Describe("Server", func() {
 					_ protocol.Version,
 				) quicConn {
 					Expect(origDestConnID).To(Equal(protocol.ParseConnectionID([]byte{0xde, 0xad, 0xc0, 0xde})))
-					Expect(*retrySrcConnID).To(Equal(protocol.ParseConnectionID([]byte{0xde, 0xca, 0xfb, 0xad})))
+					Expect(*retrySrcConnID).To(Equal(connID))
 					Expect(clientDestConnID).To(Equal(hdr.DestConnectionID))
 					Expect(destConnID).To(Equal(hdr.SrcConnectionID))
 					// make sure we're using a server-generated connection ID

@@ -371,6 +371,11 @@ func (w *responseWriter) encodeHeader(pb *headerEncoderBuf, status int) error {
 			continue
 		}
 		lowerK := lowerHeaderName(k)
+		// RFC 9114 §4.2: connection-specific headers and TE are forbidden in HTTP/3 responses.
+		switch lowerK {
+		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te":
+			continue
+		}
 		for index := range v {
 			if err := pb.enc.WriteField(qpack.HeaderField{Name: lowerK, Value: v[index]}); err != nil {
 				return err
@@ -482,9 +487,16 @@ func (w *responseWriter) writeTrailers() error {
 
 	for trailer := range w.trailers {
 		trailerName := lowerHeaderName(strings.TrimPrefix(trailer, http.TrailerPrefix))
+		// RFC 9114 §4.2: connection-specific headers and TE are forbidden in HTTP/3 trailers.
+		switch trailerName {
+		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te":
+			continue
+		}
 		if vals, ok := w.header[trailer]; ok {
 			for _, val := range vals {
 				if err := pb.enc.WriteField(qpack.HeaderField{Name: trailerName, Value: val}); err != nil {
+					w.writeBroken = true
+					w.writeErr = maybeReplaceError(err)
 					return err
 				}
 			}
@@ -497,13 +509,14 @@ func (w *responseWriter) writeTrailers() error {
 	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
 	buf = append(buf, pb.headerBuf.Bytes()...)
 	pb.outBuf = buf
-	written, err := w.str.writeUnframed(buf)
-	if err != nil && written > 0 {
+	_, err := w.str.writeUnframed(buf)
+	if err != nil {
 		w.writeBroken = true
 		w.writeErr = maybeReplaceError(err)
+		return err
 	}
 	w.trailerWritten = true
-	return err
+	return nil
 }
 
 func (w *responseWriter) HTTPStream() Stream {

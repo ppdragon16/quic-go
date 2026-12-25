@@ -364,12 +364,14 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate control stream")
 				return
 			}
-			fp := &frameParser{conn: c.Connection, r: str}
+			fp := &frameParser{conn: c.Connection, r: str, dontSkipUnknown: true}
 			f, err := fp.ParseNext()
 			if err != nil {
 				errCode := ErrCodeFrameError
 				var se settingsError
-				if errors.As(err, &se) {
+				if errors.Is(err, io.EOF) {
+					errCode = ErrCodeClosedCriticalStream
+				} else if errors.As(err, &se) {
 					errCode = ErrCodeSettingsError
 				}
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(errCode), "")
