@@ -668,6 +668,9 @@ func (p *ringPool[T]) stats() PoolStats {
 // pools. Remote UDP addresses are now embedded directly inside packetBuffer, so
 // the third return value is always zero-valued for API compatibility.
 func PacketBufferPoolStats() (buffer, large, addr PoolStats) {
+	if !packetBufferPoolsReady.Load() {
+		return PoolStats{}, PoolStats{}, PoolStats{}
+	}
 	return getBufferPool().stats(), getLargeBufferPool().stats(), PoolStats{}
 }
 

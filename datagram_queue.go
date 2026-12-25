@@ -70,6 +70,7 @@ type datagramQueue struct {
 
 	rcvMx      sync.Mutex
 	rcvQueue   ringbuffer.RingBuffer[[]byte]
+	rcvLen     atomic.Int32  // fast-path mirror of rcvQueue.Len() to skip GetBuffer+copy when full
 	rcvWaiters atomic.Int32  // number of Receive goroutines blocked on rcvd
 	rcvd       chan struct{} // used to notify Receive that a new datagram was received
 
@@ -251,6 +252,12 @@ func (h *datagramQueue) Pop() {
 // may reuse f immediately after it returns.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	payloadLen := len(f.Data)
+	if h.rcvLen.Load() >= maxDatagramRcvQueueLen {
+		if h.logger.Debug() {
+			h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", payloadLen)
+		}
+		return
+	}
 	buf := quicpool.GetBuffer(payloadLen)
 	copy(buf, f.Data)
 	var queued bool
@@ -263,12 +270,14 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	}
 	if h.rcvQueue.Len() < h.rcvQueue.Cap() {
 		h.rcvQueue.PushBack(buf)
+		h.rcvLen.Store(int32(h.rcvQueue.Len()))
 		queued = true
 		notify = h.rcvWaiters.Load() > 0
 	} else if h.rcvQueue.Cap() < maxDatagramRcvQueueLen {
 		// Queue at current capacity — one-time expansion.
 		h.rcvQueue.GrowTo(maxDatagramRcvQueueLen)
 		h.rcvQueue.PushBack(buf)
+		h.rcvLen.Store(int32(h.rcvQueue.Len()))
 		queued = true
 		notify = h.rcvWaiters.Load() > 0
 	}
@@ -309,6 +318,7 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 		h.rcvMx.Lock()
 		if !h.rcvQueue.Empty() {
 			data := h.rcvQueue.PopFront()
+			h.rcvLen.Store(int32(h.rcvQueue.Len()))
 			relay := !h.rcvQueue.Empty() && h.rcvWaiters.Load() > 0
 			h.rcvMx.Unlock()
 			if relay {
@@ -382,5 +392,6 @@ func (h *datagramQueue) CloseWithError(e error) {
 	for !h.rcvQueue.Empty() {
 		quicpool.PutBuffer(h.rcvQueue.PopFront())
 	}
+	h.rcvLen.Store(0)
 	h.rcvMx.Unlock()
 }
