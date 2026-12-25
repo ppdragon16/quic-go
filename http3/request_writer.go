@@ -91,6 +91,20 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceHeaders := traceHasWroteHeaderField(trace)
+	if traceHeaders {
+		// Validate before emitting any WroteHeaderField trace callbacks so
+		// invalid requests never report partially written headers.
+		for k, vv := range req.Header {
+			if !httpguts.ValidHeaderFieldName(k) {
+				return fmt.Errorf("invalid HTTP header name %q", k)
+			}
+			for _, v := range vv {
+				if !httpguts.ValidHeaderFieldValue(v) {
+					return fmt.Errorf("invalid HTTP header value %q for header %q", v, k)
+				}
+			}
+		}
+	}
 	writeField := func(name, value string) {
 		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
 		if traceHeaders {

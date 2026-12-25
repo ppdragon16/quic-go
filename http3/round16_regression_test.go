@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 
@@ -169,5 +170,46 @@ func TestReadResponse304PreservesGzipHeaders(t *testing.T) {
 	}
 	if resp.ContentLength != 123 {
 		t.Fatalf("304 ContentLength = %d, want 123", resp.ContentLength)
+	}
+}
+
+func TestAcquireResponseWriterDoesNotReuseWriterOrHeaderMap(t *testing.T) {
+	w1 := acquireResponseWriter(nil, nil, false, nil)
+	hdr1 := w1.Header()
+	hdr1.Set("X-Req", "one")
+	releaseResponseWriter(w1)
+
+	w2 := acquireResponseWriter(nil, nil, false, nil)
+	defer releaseResponseWriter(w2)
+	if w1 == w2 {
+		t.Fatal("acquireResponseWriter reused the same *responseWriter across requests")
+	}
+	w2.Header().Set("X-Req", "two")
+	if got := hdr1.Get("X-Req"); got != "one" {
+		t.Fatalf("retained header from previous request was mutated: got %q, want %q", got, "one")
+	}
+}
+
+func TestWriteRequestHeaderInvalidHeaderDoesNotFireWroteHeaderFieldTrace(t *testing.T) {
+	var traced []string
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteHeaderField: func(key string, _ []string) {
+			traced = append(traced, key)
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header["Bad\r\nHeader"] = []string{"value"}
+
+	mockCtrl := gomock.NewController(t)
+	qstr := mockquic.NewMockStream(mockCtrl)
+	rw := newRequestWriter()
+	if err := rw.WriteRequestHeader(qstr, req, false); err == nil {
+		t.Fatal("expected invalid header error")
+	}
+	if len(traced) != 0 {
+		t.Fatalf("invalid request emitted spurious WroteHeaderField traces: %v", traced)
 	}
 }

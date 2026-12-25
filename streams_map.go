@@ -215,7 +215,7 @@ func (m *streamsMap) OpenStream() (Stream, error) {
 		return nil, Err0RTTRejected
 	}
 	str, err := mm.OpenStream()
-	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
+	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective)
 }
 
 func (m *streamsMap) OpenStreamSync(ctx context.Context) (Stream, error) {

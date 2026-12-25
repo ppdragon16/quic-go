@@ -744,9 +744,10 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	req = req.WithContext(ctx)
 	stopCancel := context.AfterFunc(str.Context(), cancel)
 
+	var panicked bool
 	r := acquireResponseWriter(hstr, conn, req.Method == http.MethodHead, s.Logger)
 	defer func() {
-		if !r.wasStreamHijacked() {
+		if !panicked && !r.wasStreamHijacked() {
 			releaseResponseWriter(r)
 		}
 	}()
@@ -756,7 +757,6 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	}
 
 	// It's the client's responsibility to decide which requests are eligible for 0-RTT.
-	var panicked bool
 	func() {
 		defer func() {
 			if p := recover(); p != nil {

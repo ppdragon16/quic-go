@@ -74,6 +74,7 @@ type responseWriter struct {
 	// for responses smaller than maxSmallResponseSize, we buffer calls to Write,
 	// and automatically add the Content-Length header
 	smallResponseBuf []byte
+	scratch          *responseScratch
 
 	contentLen     int64 // if handler set valid Content-Length header
 	numWritten     int64 // bytes written
@@ -98,62 +99,54 @@ var (
 
 const maxPooledResponseBufCap = 16 << 10
 
-var responseWriterPool = sync.Pool{
+type responseScratch struct {
+	buf              []byte
+	smallResponseBuf []byte
+}
+
+var responseScratchPool = sync.Pool{
 	New: func() any {
-		return &responseWriter{
-			header:     make(http.Header, 8),
-			contentLen: -1,
-		}
+		return &responseScratch{}
 	},
 }
 
+// acquireResponseWriter allocates a fresh responseWriter and http.Header per
+// request (so retaining w.Header() after ServeHTTP returns never aliases a
+// future request) while pooling internal non-escaping framing/buffering slices.
 func acquireResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
-	w := responseWriterPool.Get().(*responseWriter)
-	w.str = str
-	w.conn = conn
-	w.contentLen = -1
-	w.isHead = isHead
-	w.logger = logger
-	return w
+	sc := responseScratchPool.Get().(*responseScratch)
+	return &responseWriter{
+		str:              str,
+		conn:             conn,
+		header:           make(http.Header, 8),
+		buf:              sc.buf[:0],
+		smallResponseBuf: sc.smallResponseBuf[:0],
+		scratch:          sc,
+		contentLen:       -1,
+		isHead:           isHead,
+		logger:           logger,
+	}
 }
 
 func releaseResponseWriter(w *responseWriter) {
-	w.str = nil
-	w.conn = nil
-	w.logger = nil
-	w.writeErr = nil
-	w.status = 0
-	w.contentLen = -1
-	w.numWritten = 0
-	w.headerComplete = false
-	w.headerWritten = false
-	w.isHead = false
-	w.trailerWritten = false
-	w.writeBroken = false
-	w.hijacked = false
-	if len(w.header) > 64 {
-		w.header = make(http.Header, 8)
-	} else {
-		clear(w.header)
+	sc := w.scratch
+	if sc == nil {
+		return
 	}
-	if w.trailers != nil {
-		if len(w.trailers) > 16 {
-			w.trailers = nil
-		} else {
-			clear(w.trailers)
-		}
-	}
+	w.scratch = nil
 	if cap(w.smallResponseBuf) > maxSmallResponseSize {
-		w.smallResponseBuf = nil
+		sc.smallResponseBuf = nil
 	} else {
-		w.smallResponseBuf = w.smallResponseBuf[:0]
+		sc.smallResponseBuf = w.smallResponseBuf[:0]
 	}
 	if cap(w.buf) > maxPooledResponseBufCap {
-		w.buf = nil
+		sc.buf = nil
 	} else {
-		w.buf = w.buf[:0]
+		sc.buf = w.buf[:0]
 	}
-	responseWriterPool.Put(w)
+	w.smallResponseBuf = nil
+	w.buf = nil
+	responseScratchPool.Put(sc)
 }
 
 func newResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
@@ -310,7 +303,7 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 			w.headerWritten = true
 		}
 		if written >= prefixLen {
-			w.smallResponseBuf = nil
+			w.smallResponseBuf = w.smallResponseBuf[:0]
 		}
 		if err != nil {
 			rerr := maybeReplaceError(err)
@@ -389,7 +382,7 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 			w.writeErr = rerr
 			return 0, rerr
 		}
-		w.smallResponseBuf = nil
+		w.smallResponseBuf = w.smallResponseBuf[:0]
 	}
 	var n int
 	if len(p) > 0 {
