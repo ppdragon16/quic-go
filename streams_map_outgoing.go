@@ -137,7 +137,9 @@ func (m *outgoingStreamsMap[T]) OpenStreamSync(ctx context.Context) (T, error) {
 		str := m.openStream()
 		delete(m.openQueue, queuePos)
 		m.lowestInQueue = queuePos + 1
-		m.unblockOpenSync()
+		if m.nextStream <= m.maxStream {
+			m.unblockOpenSync()
+		}
 		return str, nil
 	}
 }

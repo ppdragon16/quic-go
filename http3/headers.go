@@ -239,6 +239,19 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 	var readFirstRegularHeader, readContentLength bool
 	var seenPseudo uint8
 	var contentLengthStr string
+	var valSlab []string
+	addHeader := func(canon, val string) {
+		if existing, ok := hdr.Headers[canon]; ok {
+			hdr.Headers[canon] = append(existing, val)
+			return
+		}
+		if len(valSlab) == 0 {
+			valSlab = make([]string, 12)
+		}
+		valSlab[0] = val
+		hdr.Headers[canon] = valSlab[:1:1]
+		valSlab = valSlab[1:]
+	}
 	for {
 		h, err := decode()
 		if err != nil {
@@ -250,6 +263,30 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 		sizeLimit -= len(h.Name) + len(h.Value) + 32
 		if sizeLimit < 0 {
 			return header{}, errHeaderTooLarge
+		}
+		// Fast path: all keys in commonCanonicalHeader are valid lowercase non-pseudo
+		// HTTP header names and are never connection-specific invalid headers.
+		if canon, isCommon := commonCanonicalHeader[h.Name]; isCommon {
+			if !httpguts.ValidHeaderFieldValue(h.Value) {
+				return header{}, fmt.Errorf("invalid header field value for %s: %q", h.Name, h.Value)
+			}
+			if h.Name == "te" && (!isRequest || h.Value != "trailers") {
+				return header{}, fmt.Errorf("invalid TE header field value: %q", h.Value)
+			}
+			readFirstRegularHeader = true
+			if h.Name == "content-length" {
+				// Ignore duplicate Content-Length headers.
+				// Fail if the duplicates differ.
+				if !readContentLength {
+					readContentLength = true
+					contentLengthStr = h.Value
+				} else if contentLengthStr != h.Value {
+					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
+				}
+			} else {
+				addHeader(canon, h.Value)
+			}
+			continue
 		}
 		// field names need to be lowercase, see section 4.2 of RFC 9114
 		if !isLowerHeaderName(h.Name) {
@@ -307,27 +344,8 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 					return header{}, fmt.Errorf("invalid header field name: %q", h.Name)
 				}
 			}
-			if h.Name == "te" && (!isRequest || h.Value != "trailers") {
-				return header{}, fmt.Errorf("invalid TE header field value: %q", h.Value)
-			}
 			readFirstRegularHeader = true
-			switch h.Name {
-			case "content-length":
-				// Ignore duplicate Content-Length headers.
-				// Fail if the duplicates differ.
-				if !readContentLength {
-					readContentLength = true
-					contentLengthStr = h.Value
-				} else if contentLengthStr != h.Value {
-					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
-				}
-			default:
-				if canon, ok := commonCanonicalHeader[h.Name]; ok {
-					hdr.Headers[canon] = append(hdr.Headers[canon], h.Value)
-				} else {
-					hdr.Headers.Add(h.Name, h.Value)
-				}
-			}
+			addHeader(textproto.CanonicalMIMEHeaderKey(h.Name), h.Value)
 		}
 	}
 	hdr.ContentLength = -1
@@ -337,7 +355,7 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 		if err != nil {
 			return header{}, fmt.Errorf("invalid content length: %w", err)
 		}
-		hdr.Headers.Set("Content-Length", contentLengthStr)
+		addHeader("Content-Length", contentLengthStr)
 		hdr.ContentLength = int64(cl)
 	}
 	return hdr, nil
@@ -348,7 +366,20 @@ func parseTrailers(headers []qpack.HeaderField) (http.Header, error) {
 }
 
 func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Header, error) {
-	h := make(http.Header)
+	h := make(http.Header, 4)
+	var valSlab []string
+	addTrailer := func(canon, val string) {
+		if existing, ok := h[canon]; ok {
+			h[canon] = append(existing, val)
+			return
+		}
+		if len(valSlab) == 0 {
+			valSlab = make([]string, 4)
+		}
+		valSlab[0] = val
+		h[canon] = valSlab[:1:1]
+		valSlab = valSlab[1:]
+	}
 	for {
 		field, err := decode()
 		if err != nil {
@@ -361,10 +392,22 @@ func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Head
 		if sizeLimit < 0 {
 			return nil, errHeaderTooLarge
 		}
+		if canon, isCommon := commonCanonicalHeader[field.Name]; isCommon {
+			if !httpguts.ValidHeaderFieldValue(field.Value) {
+				return nil, fmt.Errorf("invalid header field value for %s: %q", field.Name, field.Value)
+			}
+			// RFC 9114 §4.2: the TE: trailers exception applies only to HTTP/3
+			// request headers; TE is forbidden in trailers (see also RFC 9110 §6.5.1).
+			if field.Name == "te" {
+				return nil, fmt.Errorf("invalid header field name: %q", field.Name)
+			}
+			addTrailer(canon, field.Value)
+			continue
+		}
 		if field.IsPseudo() {
 			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", field.Name)
 		}
-		if strings.ToLower(field.Name) != field.Name {
+		if !isLowerHeaderName(field.Name) {
 			return nil, fmt.Errorf("header field is not lower-case: %s", field.Name)
 		}
 		if !httpguts.ValidHeaderFieldName(field.Name) {
@@ -378,12 +421,7 @@ func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Head
 				return nil, fmt.Errorf("invalid header field name: %q", field.Name)
 			}
 		}
-		// RFC 9114 §4.2: the TE: trailers exception applies only to HTTP/3
-		// request headers; TE is forbidden in trailers (see also RFC 9110 §6.5.1).
-		if field.Name == "te" {
-			return nil, fmt.Errorf("invalid header field name: %q", field.Name)
-		}
-		h.Add(field.Name, field.Value)
+		addTrailer(textproto.CanonicalMIMEHeaderKey(field.Name), field.Value)
 	}
 	return h, nil
 }

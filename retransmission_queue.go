@@ -10,13 +10,52 @@ import (
 )
 
 type retransmissionQueue struct {
-	initial           []wire.Frame
-	initialCryptoData []*wire.CryptoFrame
+	initial           retransmitDeque[wire.Frame]
+	initialCryptoData retransmitDeque[*wire.CryptoFrame]
 
-	handshake           []wire.Frame
-	handshakeCryptoData []*wire.CryptoFrame
+	handshake           retransmitDeque[wire.Frame]
+	handshakeCryptoData retransmitDeque[*wire.CryptoFrame]
 
-	appData []wire.Frame
+	appData retransmitDeque[wire.Frame]
+}
+
+type retransmitDeque[T any] struct {
+	buf  []T
+	head int
+}
+
+func (d *retransmitDeque[T]) push(v T) {
+	d.buf = append(d.buf, v)
+}
+
+func (d *retransmitDeque[T]) len() int {
+	return len(d.buf) - d.head
+}
+
+func (d *retransmitDeque[T]) peek() T {
+	return d.buf[d.head]
+}
+
+func (d *retransmitDeque[T]) pop() {
+	var zero T
+	d.buf[d.head] = zero
+	d.head++
+	if d.head == len(d.buf) {
+		d.buf = d.buf[:0]
+		d.head = 0
+		return
+	}
+	if d.head >= 16 && d.head*2 >= cap(d.buf) {
+		n := copy(d.buf, d.buf[d.head:])
+		clear(d.buf[n:])
+		d.buf = d.buf[:n]
+		d.head = 0
+	}
+}
+
+func (d *retransmitDeque[T]) drop() {
+	d.buf = nil
+	d.head = 0
 }
 
 func newRetransmissionQueue() *retransmissionQueue {
@@ -41,103 +80,94 @@ func (q *retransmissionQueue) AddPing(encLevel protocol.EncryptionLevel) {
 
 func (q *retransmissionQueue) addInitial(f wire.Frame) {
 	if cf, ok := f.(*wire.CryptoFrame); ok {
-		q.initialCryptoData = append(q.initialCryptoData, cf)
+		q.initialCryptoData.push(cf)
 		return
 	}
-	q.initial = append(q.initial, f)
+	q.initial.push(f)
 }
 
 func (q *retransmissionQueue) addHandshake(f wire.Frame) {
 	if cf, ok := f.(*wire.CryptoFrame); ok {
-		q.handshakeCryptoData = append(q.handshakeCryptoData, cf)
+		q.handshakeCryptoData.push(cf)
 		return
 	}
-	q.handshake = append(q.handshake, f)
+	q.handshake.push(f)
 }
 
 func (q *retransmissionQueue) HasInitialData() bool {
-	return len(q.initialCryptoData) > 0 || len(q.initial) > 0
+	return q.initialCryptoData.len() > 0 || q.initial.len() > 0
 }
 
 func (q *retransmissionQueue) HasHandshakeData() bool {
-	return len(q.handshakeCryptoData) > 0 || len(q.handshake) > 0
+	return q.handshakeCryptoData.len() > 0 || q.handshake.len() > 0
 }
 
 func (q *retransmissionQueue) HasAppData() bool {
-	return len(q.appData) > 0
+	return q.appData.len() > 0
 }
 
 func (q *retransmissionQueue) addAppData(f wire.Frame) {
 	if _, ok := f.(*wire.StreamFrame); ok {
 		panic("STREAM frames are handled with their respective streams.")
 	}
-	q.appData = append(q.appData, f)
-}
-
-func popFront[T any](s []T) []T {
-	var zero T
-	s[0] = zero
-	if len(s) == 1 {
-		return s[:0]
-	}
-	return s[1:]
+	q.appData.push(f)
 }
 
 func (q *retransmissionQueue) GetInitialFrame(maxLen protocol.ByteCount, v protocol.Version) wire.Frame {
-	if len(q.initialCryptoData) > 0 {
-		f := q.initialCryptoData[0]
+	if q.initialCryptoData.len() > 0 {
+		f := q.initialCryptoData.peek()
 		newFrame, needsSplit := f.MaybeSplitOffFrame(maxLen, v)
 		if newFrame == nil && !needsSplit { // the whole frame fits
-			q.initialCryptoData = popFront(q.initialCryptoData)
+			q.initialCryptoData.pop()
 			return f
 		}
 		if newFrame != nil { // frame was split. Leave the original frame in the queue.
 			return newFrame
 		}
 	}
-	if len(q.initial) == 0 {
+	if q.initial.len() == 0 {
 		return nil
 	}
-	f := q.initial[0]
+	f := q.initial.peek()
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.initial = popFront(q.initial)
+	q.initial.pop()
 	return f
 }
 
 func (q *retransmissionQueue) GetHandshakeFrame(maxLen protocol.ByteCount, v protocol.Version) wire.Frame {
-	if len(q.handshakeCryptoData) > 0 {
-		f := q.handshakeCryptoData[0]
+	if q.handshakeCryptoData.len() > 0 {
+		f := q.handshakeCryptoData.peek()
 		newFrame, needsSplit := f.MaybeSplitOffFrame(maxLen, v)
 		if newFrame == nil && !needsSplit { // the whole frame fits
-			q.handshakeCryptoData = popFront(q.handshakeCryptoData)
+			q.handshakeCryptoData.pop()
 			return f
 		}
 		if newFrame != nil { // frame was split. Leave the original frame in the queue.
 			return newFrame
 		}
 	}
-	if len(q.handshake) == 0 {
+	if q.handshake.len() == 0 {
 		return nil
 	}
-	f := q.handshake[0]
+	f := q.handshake.peek()
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.handshake = popFront(q.handshake)
+	q.handshake.pop()
 	return f
 }
 
 func (q *retransmissionQueue) GetAppDataFrame(maxLen protocol.ByteCount, v protocol.Version) wire.Frame {
-	if len(q.appData) == 0 {
+	if q.appData.len() == 0 {
 		return nil
 	}
-	f := q.appData[0]
+	f := q.appData.peek()
 	if f.Length(v) > maxLen {
 		return nil
 	}
-	q.appData = popFront(q.appData)
+	q.appData.pop()
 	return f
 }
 
@@ -145,11 +175,11 @@ func (q *retransmissionQueue) DropPackets(encLevel protocol.EncryptionLevel) {
 	//nolint:exhaustive // Can only drop Initial and Handshake packet number space.
 	switch encLevel {
 	case protocol.EncryptionInitial:
-		q.initial = nil
-		q.initialCryptoData = nil
+		q.initial.drop()
+		q.initialCryptoData.drop()
 	case protocol.EncryptionHandshake:
-		q.handshake = nil
-		q.handshakeCryptoData = nil
+		q.handshake.drop()
+		q.handshakeCryptoData.drop()
 	default:
 		panic(fmt.Sprintf("unexpected encryption level: %s", encLevel))
 	}

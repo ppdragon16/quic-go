@@ -545,6 +545,17 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 		h.logger.Debugf("\tnewly acked packets (%d): %d", len(pns), pns)
 	}
 
+	var (
+		batchHandler StreamFrameBatchAckHandler
+		batchCount   int
+	)
+	flushStreamAckBatch := func() {
+		if batchCount > 0 {
+			batchHandler.OnAckedBatch(batchCount)
+			batchHandler = nil
+			batchCount = 0
+		}
+	}
 	for _, p := range h.ackedPackets {
 		if p.LargestAcked != protocol.InvalidPacketNumber && encLevel == protocol.Encryption1RTT {
 			h.lowestNotConfirmedAcked = max(h.lowestNotConfirmedAcked, p.LargestAcked+1)
@@ -557,16 +568,30 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 		}
 		for _, f := range p.StreamFrames {
 			if f.Handler != nil {
+				if bh, ok := f.Handler.(StreamFrameBatchAckHandler); ok {
+					f.Frame.PutBack()
+					if bh == batchHandler {
+						batchCount++
+					} else {
+						flushStreamAckBatch()
+						batchHandler = bh
+						batchCount = 1
+					}
+					continue
+				}
+				flushStreamAckBatch()
 				f.Handler.OnAcked(f.Frame)
 			}
 		}
 		if err := pnSpace.history.Remove(p.PacketNumber); err != nil {
+			flushStreamAckBatch()
 			return nil, err
 		}
 		if h.tracer != nil && h.tracer.AcknowledgedPacket != nil {
 			h.tracer.AcknowledgedPacket(encLevel, p.PacketNumber)
 		}
 	}
+	flushStreamAckBatch()
 
 	return h.ackedPackets, err
 }

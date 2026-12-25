@@ -674,17 +674,24 @@ func (s *sendStream) signalWrite() {
 
 type sendStreamAckHandler sendStream
 
-var _ ackhandler.FrameHandler = &sendStreamAckHandler{}
+var (
+	_ ackhandler.FrameHandler               = &sendStreamAckHandler{}
+	_ ackhandler.StreamFrameBatchAckHandler = &sendStreamAckHandler{}
+)
 
 func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	sf := f.(*wire.StreamFrame)
 	sf.PutBack()
+	s.OnAckedBatch(1)
+}
+
+func (s *sendStreamAckHandler) OnAckedBatch(count int) {
 	s.mutex.Lock()
 	if s.cancelled {
 		s.mutex.Unlock()
 		return
 	}
-	s.numOutstandingFrames--
+	s.numOutstandingFrames -= int64(count)
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
 	}

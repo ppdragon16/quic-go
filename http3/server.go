@@ -734,8 +734,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	}
 	hstr := newStream(str, conn, datagrams, nil)
 	hstr.fp.qr = fp.qr
-	body := newRequestBody(hstr, contentLength, conn.Context(), conn.ReceivedSettings(), conn.Settings)
-	req.Body = body
+	req.Body = newBody(hstr, contentLength)
 
 	if s.Logger != nil {
 		s.Logger.Debug("handling request", "method", req.Method, "host", req.Host, "uri", req.RequestURI)

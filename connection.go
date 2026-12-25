@@ -128,8 +128,9 @@ type connection struct {
 	version     protocol.Version
 	config      *Config
 
-	conn      sendConn
-	sendQueue sender
+	conn        sendConn
+	pathUpdater remotePathUpdater
+	sendQueue   sender
 
 	streamsMap      streamManager
 	connIDManager   *connIDManager
@@ -149,6 +150,8 @@ type connection struct {
 	unpacker      unpacker
 	frameParser   wire.FrameParser
 	packer        packer
+	cachedPacker  packer
+	lazyPacker    lazyPacketPacker
 	mtuDiscoverer mtuDiscoverer // initialized when the transport parameters are received
 
 	maxPayloadSizeEstimate atomic.Uint32
@@ -274,6 +277,7 @@ var newConnection = func(
 		s.queueControlFrame,
 		connIDGenerator,
 	)
+	s.pathUpdater, _ = conn.(remotePathUpdater)
 	s.preSetup()
 	s.sentPacketHandler, s.receivedPacketHandler = ackhandler.NewAckHandler(
 		0,
@@ -387,6 +391,7 @@ var newClientConnection = func(
 		connIDGenerator,
 	)
 	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
+	s.pathUpdater, _ = conn.(remotePathUpdater)
 	s.preSetup()
 	s.sentPacketHandler, s.receivedPacketHandler = ackhandler.NewAckHandler(
 		initialPacketNumber,
@@ -666,12 +671,22 @@ runLoop:
 						}
 						remaining -= n
 						nRel := 0
+						var (
+							hasPath      bool
+							lastPathAddr net.Addr
+							lastPathInfo packetInfo
+						)
 						for i := 0; i < n; i++ {
 							p := rxBatch[i]
 							rxBatch[i] = receivedPacket{}
 							processed, relBuf := s.handlePacketCore(p, true)
 							if processed {
 								wasProcessed = true
+								if s.perspective == protocol.PerspectiveServer {
+									hasPath = true
+									lastPathAddr = p.remoteAddr
+									lastPathInfo = p.info
+								}
 							}
 							if relBuf != nil {
 								toRelease[nRel] = relBuf
@@ -679,6 +694,9 @@ runLoop:
 							}
 							select {
 							case closeErr = <-s.closeChan:
+								if hasPath {
+									s.updateRemotePath(lastPathAddr, lastPathInfo)
+								}
 								for j := i + 1; j < n; j++ {
 									if b := rxBatch[j].buffer; b != nil {
 										b.Decrement()
@@ -694,6 +712,9 @@ runLoop:
 								break runLoop
 							default:
 							}
+						}
+						if hasPath {
+							s.updateRemotePath(lastPathAddr, lastPathInfo)
 						}
 						if nRel > 0 {
 							putBackPacketBuffers(toRelease[:nRel])
@@ -1046,14 +1067,11 @@ func (s *connection) handlePacketCore(rp receivedPacket, deferRelease bool) (boo
 	}
 
 	// Hysteria connection migration
-	// Set remote address to the address of the last received valid packet
-	if s.perspective == protocol.PerspectiveServer && processed {
-		// Connection migration
-		if updater, ok := s.conn.(interface{ setRemotePath(net.Addr, packetInfo) }); ok {
-			updater.setRemotePath(rp.remoteAddr, rp.info)
-		} else {
-			s.conn.SetRemoteAddr(rp.remoteAddr)
-		}
+	// Set remote address to the address of the last received valid packet.
+	// In batched post-handshake RX mode (deferRelease==true), the batch loop
+	// applies this once per batch for the last processed packet.
+	if !deferRelease && s.perspective == protocol.PerspectiveServer && processed {
+		s.updateRemotePath(rp.remoteAddr, rp.info)
 	}
 
 	if !dispatched && p.buffer != nil {
@@ -2437,6 +2455,18 @@ func (s *connection) sendProbePacket(sendMode ackhandler.SendMode, now time.Time
 	return s.sendPackedCoalescedPacket(packet, s.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket()), now)
 }
 
+type remotePathUpdater interface {
+	setRemotePath(net.Addr, packetInfo)
+}
+
+func (s *connection) updateRemotePath(addr net.Addr, info packetInfo) {
+	if s.pathUpdater != nil {
+		s.pathUpdater.setRemotePath(addr, info)
+	} else {
+		s.conn.SetRemoteAddr(addr)
+	}
+}
+
 type lazyPacketPacker interface {
 	appendPacketLazy(buf *packetBuffer, large bool, maxPacketSize protocol.ByteCount, cappedByGSO bool, now time.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, bool, error)
 }
@@ -2451,7 +2481,11 @@ func (s *connection) appendOneShortHeaderPacketLazy(buf *packetBuffer, large boo
 	if buf != nil {
 		startLen = buf.Len()
 	}
-	if lp, ok := s.packer.(lazyPacketPacker); ok {
+	if s.cachedPacker != s.packer {
+		s.cachedPacker = s.packer
+		s.lazyPacker, _ = s.packer.(lazyPacketPacker)
+	}
+	if lp := s.lazyPacker; lp != nil {
 		p, buf, moreToSend, err = lp.appendPacketLazy(buf, large, maxSize, cappedByGSO, now, s.version)
 	} else {
 		if buf == nil {
