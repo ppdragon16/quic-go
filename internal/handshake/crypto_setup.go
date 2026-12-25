@@ -591,11 +591,11 @@ func (h *cryptoSetup) GetInitialOpener() (LongHeaderOpener, error) {
 
 func (h *cryptoSetup) Get0RTTOpener() (LongHeaderOpener, error) {
 	if h.zeroRTTOpener == nil {
-		if h.initialOpener != nil {
-			return nil, ErrKeysNotYetAvailable
+		if h.handshakeConfirmed || h.initialOpener == nil {
+			// keys were already dropped or handshake is already confirmed
+			return nil, ErrKeysDropped
 		}
-		// if the initial opener is also not available, the keys were already dropped
-		return nil, ErrKeysDropped
+		return nil, ErrKeysNotYetAvailable
 	}
 	return h.zeroRTTOpener, nil
 }

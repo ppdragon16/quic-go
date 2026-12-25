@@ -592,3 +592,17 @@ func Test0RTTRejectionOnTransportParametersChanged(t *testing.T) {
 	require.False(t, server.ConnectionState().Used0RTT)
 	require.False(t, client.ConnectionState().Used0RTT)
 }
+
+func TestCryptoSetupGet0RTTOpenerDropsOnHandshakeConfirmed(t *testing.T) {
+	_, initialOpener := NewInitialAEAD(protocol.ParseConnectionID([]byte{1, 2, 3, 4}), protocol.PerspectiveServer, protocol.Version1)
+	cs := &cryptoSetup{
+		initialOpener: initialOpener,
+		aead:          &updatableAEAD{},
+	}
+	_, err := cs.Get0RTTOpener()
+	require.ErrorIs(t, err, ErrKeysNotYetAvailable)
+
+	cs.SetHandshakeConfirmed()
+	_, err = cs.Get0RTTOpener()
+	require.ErrorIs(t, err, ErrKeysDropped)
+}
