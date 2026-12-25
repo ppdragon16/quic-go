@@ -330,16 +330,29 @@ func (c *ClientConn) sendRequestBody(str Stream, body io.ReadCloser, contentLeng
 		}
 		return err
 	}
-	var extra int64
-	extra, err = io.CopyBuffer(io.Discard, sr, buf)
-	n += extra
-	if n != contentLength {
+	if n < contentLength {
 		if !sr.canceled {
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		}
 		return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
 	}
-	return err
+	// Probe at most 1 extra byte to detect bodies longer than Content-Length
+	// without hanging on unbounded readers or reading past EOF on short bodies.
+	var extra int64
+	extra, err = io.CopyBuffer(io.Discard, io.LimitReader(sr, 1), buf[:1])
+	if err != nil {
+		if !sr.canceled {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
+		return err
+	}
+	if extra > 0 {
+		if !sr.canceled {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
+		return fmt.Errorf("http: ContentLength=%d with Body length > %d", contentLength, contentLength)
+	}
+	return nil
 }
 
 func (c *ClientConn) doRequest(req *http.Request, str *requestStream) (*http.Response, error) {

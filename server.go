@@ -706,6 +706,14 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		}
 	}
 
+	if (token == nil || !token.IsRetryToken) && hdr.DestConnectionID.Len() < protocol.MinConnectionIDLenInitial {
+		if s.tracer != nil && s.tracer.DroppedPacket != nil {
+			s.tracer.DroppedPacket(p.remoteAddr, logging.PacketTypeInitial, p.Size(), logging.PacketDropUnexpectedPacket)
+		}
+		p.buffer.Release()
+		return errors.New("too short connection ID")
+	}
+
 	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
 		// Retry invalidates all 0-RTT packets sent.
 		s.deleteZeroRTTQueue(hdr.DestConnectionID)

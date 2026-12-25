@@ -61,9 +61,10 @@ type connection struct {
 	settings         *Settings
 	receivedSettings chan struct{}
 
-	idleTimeout time.Duration
-	idleTimer   *time.Timer
-	closed      bool
+	idleTimeout  time.Duration
+	idleTimer    *time.Timer
+	idleTimerGen uint64
+	closed       bool
 
 	// Cached immutable TLS state (after handshake completes) and formatted
 	// remote UDP address to avoid per-request locks and heap allocations.
@@ -143,18 +144,27 @@ func newConnection(
 		streams:          make(map[protocol.StreamID]*datagrammer),
 	}
 	if idleTimeout > 0 {
-		c.idleTimer = time.AfterFunc(idleTimeout, c.onIdleTimer)
+		gen := c.idleTimerGen
+		c.idleTimer = time.AfterFunc(idleTimeout, func() { c.onIdleTimer(gen) })
 	}
 	return c
 }
 
-func (c *connection) onIdleTimer() {
-	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
+func (c *connection) onIdleTimer(gen uint64) {
+	c.streamMx.Lock()
+	if c.closed || len(c.streams) > 0 || c.idleTimerGen != gen {
+		c.streamMx.Unlock()
+		return
+	}
+	c.closed = true
+	c.streamMx.Unlock()
+	c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
 }
 
 func (c *connection) stopIdleTimer() {
 	c.streamMx.Lock()
 	c.closed = true
+	c.idleTimerGen++
 	if c.idleTimer != nil {
 		c.idleTimer.Stop()
 	}
@@ -166,7 +176,12 @@ func (c *connection) clearStream(id quic.StreamID) {
 	dg := c.streams[id]
 	delete(c.streams, id)
 	if !c.closed && c.idleTimeout > 0 && len(c.streams) == 0 {
-		c.idleTimer.Reset(c.idleTimeout)
+		if c.idleTimer != nil {
+			c.idleTimer.Stop()
+		}
+		c.idleTimerGen++
+		gen := c.idleTimerGen
+		c.idleTimer = time.AfterFunc(c.idleTimeout, func() { c.onIdleTimer(gen) })
 	}
 	c.streamMx.Unlock()
 	if dg != nil {
@@ -254,7 +269,10 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 		recvErr := c.datagramRecvErr
 		if c.idleTimeout > 0 {
 			if len(c.streams) == 1 {
-				c.idleTimer.Stop()
+				c.idleTimerGen++
+				if c.idleTimer != nil {
+					c.idleTimer.Stop()
+				}
 			}
 		}
 		c.streamMx.Unlock()
@@ -349,7 +367,12 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 			fp := &frameParser{conn: c.Connection, r: str}
 			f, err := fp.ParseNext()
 			if err != nil {
-				c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+				errCode := ErrCodeFrameError
+				var se settingsError
+				if errors.As(err, &se) {
+					errCode = ErrCodeSettingsError
+				}
+				c.Connection.CloseWithError(quic.ApplicationErrorCode(errCode), "")
 				return
 			}
 			sf, ok := f.(*settingsFrame)

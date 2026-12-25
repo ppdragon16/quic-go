@@ -646,7 +646,7 @@ func (s *Server) handleConn(conn quic.Connection) error {
 			break
 		}
 
-		nextStreamID = str.StreamID() + 4
+		nextStreamID = max(nextStreamID, str.StreamID()+4)
 		wg.Add(1)
 		go func() {
 			// handleRequest will return once the request has been handled,
@@ -779,6 +779,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	}
 
 	// only write response when there is no panic
+	var shortBody bool
 	if !panicked {
 		// response not written to the client yet, set Content-Length when allowed by RFC 9110 §8.6
 		if !r.headerWritten {
@@ -796,7 +797,12 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 			}
 		}
 		r.Flush()
-		r.flushTrailers()
+		shortBody = r.contentLen >= 0 && r.numWritten < r.contentLen &&
+			!r.isHead && bodyAllowedForStatus(r.status) &&
+			!(req.Method == http.MethodConnect && r.status >= 200 && r.status < 300)
+		if !shortBody {
+			r.flushTrailers()
+		}
 	}
 
 	// abort the stream when there is a panic
@@ -814,7 +820,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
 
-	if r.writeBroken || !r.headerWritten {
+	if r.writeBroken || !r.headerWritten || shortBody {
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
 		return
 	}

@@ -136,6 +136,13 @@ type settingsFrame struct {
 	Other map[uint64]uint64 // all settings that we don't explicitly recognize
 }
 
+type settingsError struct {
+	err error
+}
+
+func (e settingsError) Error() string { return e.err.Error() }
+func (e settingsError) Unwrap() error { return e.err }
+
 func parseSettingsFrame(r io.Reader, l uint64) (*settingsFrame, error) {
 	if l > 8*(1<<10) {
 		return nil, fmt.Errorf("unexpected size for SETTINGS frame: %d", l)
@@ -167,27 +174,30 @@ func parseSettingsFrame(r io.Reader, l uint64) (*settingsFrame, error) {
 		}
 
 		switch id {
+		case 0x02, 0x03, 0x04, 0x05:
+			// RFC 9114 §7.2.4.1: HTTP/2-only settings identifiers MUST be treated as H3_SETTINGS_ERROR.
+			return nil, settingsError{err: fmt.Errorf("reserved HTTP/2 setting: %#x", id)}
 		case settingExtendedConnect:
 			if readExtendedConnect {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, settingsError{err: fmt.Errorf("duplicate setting: %d", id)}
 			}
 			readExtendedConnect = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)
+				return nil, settingsError{err: fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)}
 			}
 			frame.ExtendedConnect = val == 1
 		case settingDatagram:
 			if readDatagram {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, settingsError{err: fmt.Errorf("duplicate setting: %d", id)}
 			}
 			readDatagram = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)
+				return nil, settingsError{err: fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)}
 			}
 			frame.Datagram = val == 1
 		default:
 			if _, ok := frame.Other[id]; ok {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, settingsError{err: fmt.Errorf("duplicate setting: %d", id)}
 			}
 			if frame.Other == nil {
 				frame.Other = make(map[uint64]uint64)

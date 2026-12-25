@@ -1025,10 +1025,10 @@ func (h *sentPacketHandler) ResetForRetry(now time.Time) {
 		if firstPacketSendTime.IsZero() {
 			firstPacketSendTime = p.SendTime
 		}
-		if p.declaredLost || p.skippedPacket {
-			return true, nil
+		if !p.declaredLost && !p.skippedPacket {
+			h.queueFramesForRetransmission(p)
 		}
-		h.queueFramesForRetransmission(p)
+		putPacket(p)
 		return true, nil
 	})
 	// All application data packets sent at this point are 0-RTT packets.
@@ -1037,6 +1037,7 @@ func (h *sentPacketHandler) ResetForRetry(now time.Time) {
 		if !p.declaredLost && !p.skippedPacket {
 			h.queueFramesForRetransmission(p)
 		}
+		putPacket(p)
 		return true, nil
 	})
 
@@ -1066,6 +1067,8 @@ func (h *sentPacketHandler) ResetForRetry(now time.Time) {
 		}
 	}
 	h.ptoCount = 0
+	h.numProbesToSend = 0
+	h.ptoMode = SendNone
 }
 
 func (h *sentPacketHandler) setCongestionControl(cc congestion.SendAlgorithmWithDebugInfos) {

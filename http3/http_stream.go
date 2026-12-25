@@ -82,6 +82,9 @@ func (s *stream) Read(b []byte) (int, error) {
 			switch f := frame.(type) {
 			case *dataFrame:
 				if s.parsedTrailer {
+					if s.conn != nil {
+						s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "DATA frame received after trailers")
+					}
 					return 0, errors.New("DATA frame received after trailers")
 				}
 				if f.Length == 0 {
@@ -91,6 +94,9 @@ func (s *stream) Read(b []byte) (int, error) {
 				break parseLoop
 			case *headersFrame:
 				if s.parsedTrailer {
+					if s.conn != nil {
+						s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "additional HEADERS frame received after trailers")
+					}
 					return 0, errors.New("additional HEADERS frame received after trailers")
 				}
 				s.parsedTrailer = true
@@ -308,9 +314,13 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 
 	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
 	// See section 4.1.2 of RFC 9114.
+	// Successful 2xx CONNECT responses open an unbounded tunnel stream (RFC 9110 §9.3.6).
 	// HEAD and bodyless status codes (1xx, 204, 304) carry no body even when Content-Length > 0.
+	isSuccessfulConnect := s.isConnect && res.StatusCode >= 200 && res.StatusCode < 300
 	bodyContentLength := res.ContentLength
-	if s.isHead || !bodyAllowedForStatus(res.StatusCode) {
+	if isSuccessfulConnect {
+		bodyContentLength = -1
+	} else if s.isHead || !bodyAllowedForStatus(res.StatusCode) {
 		bodyContentLength = 0
 	}
 	respBody := newResponseBody(s.stream, bodyContentLength, s.reqDone)
@@ -319,7 +329,6 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200
 	isNoContent := res.StatusCode == http.StatusNoContent
-	isSuccessfulConnect := s.isConnect && res.StatusCode >= 200 && res.StatusCode < 300
 	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {
 		res.ContentLength = 0
 	}

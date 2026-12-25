@@ -193,7 +193,8 @@ type connection struct {
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline time.Time
 
-	peerParams atomic.Pointer[wire.TransportParameters]
+	peerParams         atomic.Pointer[wire.TransportParameters]
+	restoredPeerParams *wire.TransportParameters
 
 	timer connectionTimer
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
@@ -856,6 +857,24 @@ func (s *connection) idleTimeoutStartTime() time.Time {
 }
 
 func (s *connection) handleHandshakeComplete(now time.Time) error {
+	// On the client side, verify that a server accepting 0-RTT did not reduce any
+	// transport parameter limits (RFC 9000 §7.4.1/§7.4.2). This check must run
+	// here as well as in handleTransportParameters because EncryptedExtensions
+	// (carrying transport parameters) often arrives before server Finished sets
+	// ConnectionState().Used0RTT = true.
+	if s.perspective == protocol.PerspectiveClient && s.restoredPeerParams != nil {
+		restored := s.restoredPeerParams
+		s.restoredPeerParams = nil
+		if s.ConnectionState().Used0RTT {
+			peerParams := s.peerParams.Load()
+			if peerParams == nil || !peerParams.ValidForUpdate(restored) {
+				return &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: "server sent reduced limits after accepting 0-RTT data",
+				}
+			}
+		}
+	}
 	defer close(s.handshakeCompleteChan)
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
@@ -1951,6 +1970,7 @@ func (s *connection) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now 
 		s.droppedInitialKeys = true
 		s.cryptoStreamHandler.DiscardInitialKeys()
 	case protocol.Encryption0RTT:
+		s.restoredPeerParams = nil
 		s.streamsMap.ResetFor0RTT()
 		s.framer.Handle0RTTRejection()
 		if s.datagramQueue != nil {
@@ -1967,6 +1987,7 @@ func (s *connection) restoreTransportParameters(params *wire.TransportParameters
 		s.logger.Debugf("Restoring Transport Parameters: %s", params)
 	}
 
+	s.restoredPeerParams = params
 	s.peerParams.Store(params)
 	s.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
 	s.connFlowController.UpdateSendWindow(params.InitialMaxData)

@@ -215,7 +215,30 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	// Keep cl.useCount elevated until the response body finishes/closes on a
 	// successful RoundTrip so CloseIdleConnections does not kill an active stream.
 	releasedUseCount := false
-	releaseUseCount := func() { cl.useCount.Add(-1) }
+	releaseUseCount := func() {
+		if cl.useCount.Add(-1) != 0 {
+			return
+		}
+		select {
+		case <-cl.dialing:
+			return
+		default:
+		}
+		// All waiters left while the shared dial is still in progress: cancel it
+		// and evict the entry under t.mutex so no subsequent caller sees a canceled dial.
+		t.mutex.Lock()
+		if cl.useCount.Load() == 0 {
+			select {
+			case <-cl.dialing:
+			default:
+				if t.clients[hostname] == cl {
+					delete(t.clients, hostname)
+				}
+				cl.cancel()
+			}
+		}
+		t.mutex.Unlock()
+	}
 	defer func() {
 		if !releasedUseCount {
 			releaseUseCount()
@@ -334,7 +357,7 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 		if onlyCached {
 			return nil, false, ErrNoCachedConn
 		}
-		ctx, cancel := context.WithCancel(ctx)
+		dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		cl = &roundTripperWithCount{
 			dialing: make(chan struct{}),
 			cancel:  cancel,
@@ -342,7 +365,7 @@ func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached b
 		go func() {
 			defer close(cl.dialing)
 			defer cancel()
-			conn, rt, err := t.dial(ctx, hostname)
+			conn, rt, err := t.dial(dialCtx, hostname)
 			if err != nil {
 				cl.dialErr = err
 				t.removeClient(hostname, cl)
