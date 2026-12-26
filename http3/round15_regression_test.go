@@ -159,7 +159,7 @@ func TestReadResponse2xxConnectIgnoresContentLength(t *testing.T) {
 	qconn := mockquic.NewMockEarlyConnection(mockCtrl)
 	qconn.EXPECT().ConnectionState().Return(quic.ConnectionState{}).AnyTimes()
 	h3c := newConnection(context.Background(), qconn, false, protocol.PerspectiveClient, nil, 0)
-	rs := newRequestStream(newStream(qstr, h3c, nil, nil), nil, nil, h3c.decoder, true, 4096, &http.Response{}, nil)
+	rs := newRequestStream(newStream(qstr, h3c, nil, nil), nil, h3c.decoder, true, 4096, &http.Response{}, nil)
 	rs.isConnect = true
 
 	res, err := rs.ReadResponse()

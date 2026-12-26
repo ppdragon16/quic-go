@@ -119,7 +119,7 @@ func newClientConn(
 
 // OpenRequestStream opens a new request stream on the HTTP/3 connection.
 func (c *ClientConn) OpenRequestStream(ctx context.Context) (RequestStream, error) {
-	return c.connection.openRequestStream(ctx, c.requestWriter, nil, c.disableCompression, c.maxResponseHeaderBytes)
+	return c.connection.openRequestStream(ctx, c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
 }
 
 func (c *ClientConn) setupConn() error {
@@ -240,7 +240,6 @@ func (c *ClientConn) roundTrip(req *http.Request, useCount *atomic.Int64) (*http
 	str, err := c.connection.openRequestStream(
 		req.Context(),
 		c.requestWriter,
-		nil,
 		c.disableCompression,
 		c.maxResponseHeaderBytes,
 	)
@@ -254,11 +253,10 @@ func (c *ClientConn) roundTrip(req *http.Request, useCount *atomic.Int64) (*http
 	// cancelable, register an AfterFunc that is stopped as soon as the response
 	// body finishes or doRequest returns an error.
 	var stopCancel func() bool
-	var cancelDone chan struct{}
 	if req.Context().Done() != nil {
-		cancelDone = make(chan struct{})
+		str.cancelWG.Add(1)
 		stopCancel = context.AfterFunc(req.Context(), func() {
-			defer close(cancelDone)
+			defer str.cancelWG.Done()
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		})
@@ -269,7 +267,7 @@ func (c *ClientConn) roundTrip(req *http.Request, useCount *atomic.Int64) (*http
 	rsp, err := c.doRequest(req, str)
 	if err != nil { // if any error occurred
 		if stopCancel != nil && !stopCancel() {
-			<-cancelDone
+			str.cancelWG.Wait()
 		}
 		return nil, true, maybeReplaceError(err)
 	}

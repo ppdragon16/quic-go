@@ -243,3 +243,20 @@ func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
 		h.cleanupStart()
 	}
 }
+
+// drain removes all packets from the ring, invoking fn on each non-nil packet
+// after clearing its slot. The backing ring and highestPacketNumber are
+// preserved so any subsequent history operations remain valid.
+func (h *sentPacketHistory) drain(fn func(*packet)) {
+	mask := len(h.ring) - 1
+	for i := 0; i < h.length; i++ {
+		idx := (h.head + i) & mask
+		if p := h.ring[idx]; p != nil {
+			h.ring[idx] = nil
+			fn(p)
+		}
+	}
+	h.head = 0
+	h.length = 0
+	h.numOutstanding = 0
+}

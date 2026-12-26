@@ -212,13 +212,16 @@ func (w *responseWriter) WriteHeader(status int) {
 }
 
 func (w *responseWriter) sniffContentType(p []byte) {
+	if len(p) == 0 {
+		return
+	}
 	// If no content type, apply sniffing algorithm to body.
 	// We can't use `w.header.Get` here since if the Content-Type was set to nil, we shouldn't do sniffing.
 	_, haveType := w.header["Content-Type"]
 
 	// If the Content-Encoding was set and is non-blank, we shouldn't sniff the body.
 	hasCE := w.header.Get("Content-Encoding") != ""
-	if !hasCE && !haveType && len(p) > 0 {
+	if !hasCE && !haveType {
 		w.header.Set("Content-Type", http.DetectContentType(p))
 	}
 }

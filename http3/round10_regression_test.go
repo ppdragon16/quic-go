@@ -65,7 +65,6 @@ func TestClientDoRequestCancelsStreamOnSendHeaderError(t *testing.T) {
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
 		cc.requestWriter,
-		nil,
 		cc.decoder,
 		true,
 		defaultMaxResponseHeaderBytes,
@@ -108,7 +107,6 @@ func TestClientDoRequestCancelsStreamOnTooMany1xx(t *testing.T) {
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
 		cc.requestWriter,
-		nil,
 		cc.decoder,
 		true,
 		defaultMaxResponseHeaderBytes,
@@ -216,7 +214,6 @@ func TestReadResponseResetsTrailerAndUncompressedAfter1xx(t *testing.T) {
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
 		cc.requestWriter,
-		nil,
 		cc.decoder,
 		false, // compression enabled
 		defaultMaxResponseHeaderBytes,

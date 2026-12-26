@@ -741,11 +741,11 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	}
 
 	ctx, cancel := context.WithCancel(conn.Context())
-	req = req.WithContext(ctx)
+	reqPtr := req.WithContext(ctx)
 	stopCancel := context.AfterFunc(str.Context(), cancel)
 
 	var panicked bool
-	r := acquireResponseWriter(hstr, conn, req.Method == http.MethodHead, s.Logger)
+	r := acquireResponseWriter(hstr, conn, reqPtr.Method == http.MethodHead, s.Logger)
 	defer func() {
 		if !panicked && !r.wasStreamHijacked() {
 			releaseResponseWriter(r)
@@ -775,7 +775,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 				logger.Error("http: panic serving", "arg", p, "trace", string(buf))
 			}
 		}()
-		handler.ServeHTTP(r, req)
+		handler.ServeHTTP(r, reqPtr)
 	}()
 
 	if r.wasStreamHijacked() {
@@ -793,7 +793,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 			}
 			allowSynthesizedCL := bodyAllowedForStatus(status) &&
 				!(r.isHead && r.numWritten == 0) &&
-				!(req.Method == http.MethodConnect && status >= 200 && status < 300)
+				!(reqPtr.Method == http.MethodConnect && status >= 200 && status < 300)
 			if allowSynthesizedCL {
 				if _, haveCL := r.header["Content-Length"]; !haveCL {
 					r.header.Set("Content-Length", strconv.FormatInt(r.numWritten, 10))
@@ -803,7 +803,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 		r.Flush()
 		shortBody = r.contentLen >= 0 && r.numWritten < r.contentLen &&
 			!r.isHead && bodyAllowedForStatus(r.status) &&
-			!(req.Method == http.MethodConnect && r.status >= 200 && r.status < 300)
+			!(reqPtr.Method == http.MethodConnect && r.status >= 200 && r.status < 300)
 		if !shortBody {
 			r.flushTrailers()
 		}

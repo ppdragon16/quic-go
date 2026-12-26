@@ -26,13 +26,18 @@ type body struct {
 	hasContentLength       bool
 }
 
-func newBody(str *stream, contentLength int64) *body {
-	b := &body{str: str}
+func makeBody(str *stream, contentLength int64) body {
+	b := body{str: str}
 	if contentLength >= 0 {
 		b.hasContentLength = true
 		b.remainingContentLength = contentLength
 	}
 	return b
+}
+
+func newBody(str *stream, contentLength int64) *body {
+	b := makeBody(str, contentLength)
+	return &b
 }
 
 func (r *body) StreamID() quic.StreamID { return r.str.StreamID() }
@@ -92,7 +97,7 @@ var _ io.ReadCloser = &hijackableBody{}
 
 func newResponseBody(str *stream, contentLength int64, onReqDone func()) *hijackableBody {
 	return &hijackableBody{
-		body:      *newBody(str, contentLength),
+		body:      makeBody(str, contentLength),
 		onReqDone: onReqDone,
 	}
 }

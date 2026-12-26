@@ -1085,12 +1085,13 @@ func (p *packetPacker) MaybePackProbePacket(
 
 func (p *packetPacker) PackMTUProbePacket(ping ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
 	pl := payload{
-		frames: []ackhandler.Frame{ping},
+		frames: append(ackhandler.GetFrames(), ping),
 		length: ping.Frame.Length(v),
 	}
 	buffer := getPacketBuffer()
 	s, err := p.cryptoSetup.Get1RTTSealer()
 	if err != nil {
+		ackhandler.PutFrames(pl.frames)
 		buffer.Release()
 		return shortHeaderPacket{}, nil, err
 	}
@@ -1100,6 +1101,7 @@ func (p *packetPacker) PackMTUProbePacket(ping ackhandler.Frame, size protocol.B
 	kp := s.KeyPhase()
 	packet, err := p.appendShortHeaderPacket(buffer, connID, pn, pnLen, kp, pl, padding, size, s, true, v)
 	if err != nil {
+		ackhandler.PutFrames(pl.frames)
 		buffer.Release()
 		return shortHeaderPacket{}, nil, err
 	}

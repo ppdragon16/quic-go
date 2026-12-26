@@ -201,7 +201,6 @@ func (c *connection) clearStream(id quic.StreamID) {
 func (c *connection) openRequestStream(
 	ctx context.Context,
 	requestWriter *requestWriter,
-	onReqDone func(),
 	disableCompression bool,
 	maxHeaderBytes uint64,
 ) (*requestStream, error) {
@@ -224,16 +223,23 @@ func (c *connection) openRequestStream(
 		qstr = newStateTrackingStream(str, c, datagrams)
 	}
 	rsp := &http.Response{}
-	hstr := newStream(qstr, c, datagrams, func(r io.Reader, l uint64) error {
-		hdr, err := c.decodeTrailers(r, l, maxHeaderBytes)
-		if err != nil {
-			return err
-		}
-		rsp.Trailer = hdr
-		return nil
-	})
 	trace := httptrace.ContextClientTrace(ctx)
-	return newRequestStream(hstr, requestWriter, onReqDone, c.decoder, disableCompression, maxHeaderBytes, rsp, trace), nil
+	return &requestStream{
+		stream: stream{
+			Stream:          qstr,
+			conn:            c,
+			fp:              frameParser{r: qstr, conn: c},
+			datagrams:       datagrams,
+			trailerRsp:      rsp,
+			maxTrailerBytes: maxHeaderBytes,
+		},
+		requestWriter:      requestWriter,
+		decoder:            c.decoder,
+		disableCompression: disableCompression,
+		maxHeaderBytes:     maxHeaderBytes,
+		response:           rsp,
+		trace:              trace,
+	}, nil
 }
 
 func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http.Header, error) {

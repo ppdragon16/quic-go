@@ -150,7 +150,6 @@ func TestReadResponse304PreservesGzipHeaders(t *testing.T) {
 	rs := newRequestStream(
 		newStream(qstr, h3conn, nil, nil),
 		nil,
-		nil,
 		qpack.NewDecoder(),
 		false,
 		1<<20,

@@ -188,12 +188,12 @@ func (h *sentPacketHandler) ReleaseStreamFrames() {
 		if pnSpace == nil {
 			continue
 		}
-		_ = pnSpace.history.Iterate(func(p *packet) (bool, error) {
+		pnSpace.history.drain(func(p *packet) {
+			h.removeFromBytesInFlight(p)
 			for _, f := range p.StreamFrames {
 				f.Frame.PutBack()
 			}
-			p.StreamFrames = nil
-			return true, nil
+			putPacket(p)
 		})
 	}
 }
@@ -211,9 +211,9 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now t
 		if pnSpace == nil {
 			return
 		}
-		pnSpace.history.Iterate(func(p *packet) (bool, error) {
+		pnSpace.history.drain(func(p *packet) {
 			h.removeFromBytesInFlight(p)
-			return true, nil
+			putPacket(p)
 		})
 	}
 	// drop the packet history

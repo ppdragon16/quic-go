@@ -91,7 +91,7 @@ func TestReceiveDatagramsConnectionCloseWakesStreamReceivers(t *testing.T) {
 	})
 
 	h3conn := newConnection(context.Background(), qconn, true, protocol.PerspectiveClient, nil, 0)
-	reqStr, err := h3conn.openRequestStream(context.Background(), newRequestWriter(), nil, true, 1024)
+	reqStr, err := h3conn.openRequestStream(context.Background(), newRequestWriter(), true, 1024)
 	require.NoError(t, err)
 
 	go func() { _ = h3conn.receiveDatagrams() }()

@@ -432,13 +432,17 @@ func parseTrailersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Head
 }
 
 func requestFromHeaders(headerFields []qpack.HeaderField) (*http.Request, error) {
-	return requestFromHeadersIncremental(decodeFromSlice(headerFields), math.MaxInt)
-}
-
-func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*http.Request, error) {
-	hdr, err := parseHeadersIncremental(decode, true, sizeLimit)
+	req, err := requestFromHeadersIncremental(decodeFromSlice(headerFields), math.MaxInt)
 	if err != nil {
 		return nil, err
+	}
+	return &req, nil
+}
+
+func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (http.Request, error) {
+	hdr, err := parseHeadersIncremental(decode, true, sizeLimit)
+	if err != nil {
+		return http.Request{}, err
 	}
 	// concatenate cookie headers, see https://tools.ietf.org/html/rfc6265#section-5.4
 	if len(hdr.Headers["Cookie"]) > 1 {
@@ -450,18 +454,18 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 	isExtendedConnected := isConnect && hdr.Protocol != ""
 	if isExtendedConnected {
 		if hdr.Scheme == "" || hdr.Path == "" || hdr.Authority == "" {
-			return nil, errors.New("extended CONNECT: :scheme, :path and :authority must not be empty")
+			return http.Request{}, errors.New("extended CONNECT: :scheme, :path and :authority must not be empty")
 		}
 	} else if isConnect {
 		if hdr.Path != "" || hdr.Authority == "" { // normal CONNECT
-			return nil, errors.New(":path must be empty and :authority must not be empty")
+			return http.Request{}, errors.New(":path must be empty and :authority must not be empty")
 		}
 	} else if len(hdr.Path) == 0 || len(hdr.Authority) == 0 || len(hdr.Method) == 0 {
-		return nil, errors.New(":path, :authority and :method must not be empty")
+		return http.Request{}, errors.New(":path, :authority and :method must not be empty")
 	}
 
 	if !isExtendedConnected && len(hdr.Protocol) > 0 {
-		return nil, errors.New(":protocol must be empty")
+		return http.Request{}, errors.New(":protocol must be empty")
 	}
 
 	var u *url.URL
@@ -473,7 +477,7 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 		if isExtendedConnected {
 			u, err = url.ParseRequestURI(hdr.Path)
 			if err != nil {
-				return nil, err
+				return http.Request{}, err
 			}
 			protocol = hdr.Protocol
 		} else {
@@ -485,12 +489,12 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 	} else {
 		u, err = url.ParseRequestURI(hdr.Path)
 		if err != nil {
-			return nil, fmt.Errorf("invalid request URI: %w", err)
+			return http.Request{}, fmt.Errorf("invalid request URI: %w", err)
 		}
 		requestURI = hdr.Path
 	}
 
-	return &http.Request{
+	return http.Request{
 		Method:        hdr.Method,
 		URL:           u,
 		Proto:         protocol,

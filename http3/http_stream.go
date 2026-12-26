@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go"
@@ -53,10 +54,12 @@ type stream struct {
 
 	datagrams *datagrammer
 
-	parseTrailer  func(io.Reader, uint64) error
-	parsedTrailer bool
-	writeBroken   bool // set after a partial DATA frame write error to prevent corrupting HTTP/3 framing
-	writeErr      error
+	parseTrailer    func(io.Reader, uint64) error
+	trailerRsp      *http.Response
+	maxTrailerBytes uint64
+	parsedTrailer   bool
+	writeBroken     bool // set after a partial DATA frame write error to prevent corrupting HTTP/3 framing
+	writeErr        error
 }
 
 var _ Stream = &stream{}
@@ -113,8 +116,16 @@ func (s *stream) Read(b []byte) (int, error) {
 					}
 					continue
 				}
-				if err := s.parseTrailer(s.Stream, f.Length); err != nil {
-					return 0, err
+				if s.parseTrailer != nil {
+					if err := s.parseTrailer(s.Stream, f.Length); err != nil {
+						return 0, err
+					}
+				} else if s.trailerRsp != nil {
+					hdr, err := s.conn.decodeTrailers(s.Stream, f.Length, s.maxTrailerBytes)
+					if err != nil {
+						return 0, err
+					}
+					s.trailerRsp.Trailer = hdr
 				}
 				continue
 			default:
@@ -185,14 +196,15 @@ func (s *stream) StreamID() protocol.StreamID {
 // The stream conforms to the quic.Stream interface, but instead of writing to and reading directly
 // from the QUIC stream, it writes to and reads from the HTTP stream.
 type requestStream struct {
-	*stream
+	stream
 
+	respBody     hijackableBody
 	responseBody io.ReadCloser // set by ReadResponse
+	cancelWG     sync.WaitGroup
 
 	decoder            *qpack.Decoder
 	requestWriter      *requestWriter
 	maxHeaderBytes     uint64
-	onReqDone          func()
 	stopCancel         func() bool
 	useCount           *atomic.Int64
 	disableCompression bool
@@ -211,7 +223,6 @@ var _ RequestStream = &requestStream{}
 func newRequestStream(
 	str *stream,
 	requestWriter *requestWriter,
-	onReqDone func(),
 	decoder *qpack.Decoder,
 	disableCompression bool,
 	maxHeaderBytes uint64,
@@ -219,9 +230,8 @@ func newRequestStream(
 	trace *httptrace.ClientTrace,
 ) *requestStream {
 	return &requestStream{
-		stream:             str,
+		stream:             *str,
 		requestWriter:      requestWriter,
-		onReqDone:          onReqDone,
 		decoder:            decoder,
 		disableCompression: disableCompression,
 		maxHeaderBytes:     maxHeaderBytes,
@@ -330,9 +340,12 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	} else if s.isHead || !bodyAllowedForStatus(res.StatusCode) {
 		bodyContentLength = 0
 	}
-	respBody := newResponseBody(s.stream, bodyContentLength, s.onReqDone)
-	respBody.stopCancel = s.stopCancel
-	respBody.useCount = s.useCount
+	s.respBody = hijackableBody{
+		body:       makeBody(&s.stream, bodyContentLength),
+		stopCancel: s.stopCancel,
+		useCount:   s.useCount,
+	}
+	respBody := &s.respBody
 
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200

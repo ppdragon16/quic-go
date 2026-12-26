@@ -119,6 +119,8 @@ func (r *linuxOOBRead) read(c *oobConn, refill int) (int, error) {
 		}
 	}
 
+	r.recvN = 0
+	r.recvErr = nil
 	err := c.rawConn.Read(r.recvFn)
 	if err != nil {
 		if r.recvN > 0 {

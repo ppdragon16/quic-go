@@ -75,17 +75,6 @@ type receivedPacket struct {
 
 func (p *receivedPacket) Size() protocol.ByteCount { return protocol.ByteCount(len(p.data)) }
 
-func (p *receivedPacket) Clone() *receivedPacket {
-	return &receivedPacket{
-		remoteAddr: p.remoteAddr,
-		rcvTime:    p.rcvTime,
-		data:       p.data,
-		buffer:     p.buffer,
-		ecn:        p.ecn,
-		info:       p.info,
-	}
-}
-
 type connRunner interface {
 	Add(protocol.ConnectionID, packetHandler) bool
 	Retire(protocol.ConnectionID)
@@ -998,7 +987,6 @@ func (s *connection) handlePacketCore(rp receivedPacket, deferRelease bool) (boo
 	p := rp
 	for len(data) > 0 {
 		if counter > 0 {
-			p = *(p.Clone())
 			p.data = data
 
 			destConnID, err := wire.ParseConnectionID(p.data, s.srcConnIDLen)

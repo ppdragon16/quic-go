@@ -16,6 +16,7 @@ var (
 // per-process bound shared by all connections, reached only under load.
 const (
 	frameSlicePoolMax    = 4096
+	frameSlicePoolMinCap = 8
 	frameSlicePoolMaxCap = 64
 )
 
@@ -24,7 +25,7 @@ func GetFrames() []Frame { return framesPool.Get()[:0] }
 
 // PutFrames returns frames to the pool. It must not be used afterwards.
 func PutFrames(frames []Frame) {
-	if cap(frames) == 0 || cap(frames) > frameSlicePoolMaxCap {
+	if cap(frames) < frameSlicePoolMinCap || cap(frames) > frameSlicePoolMaxCap {
 		return
 	}
 	clear(frames)
@@ -36,7 +37,7 @@ func GetStreamFrames() []StreamFrame { return streamFramesPool.Get()[:0] }
 
 // PutStreamFrames returns streamFrames to the pool. It must not be used afterwards.
 func PutStreamFrames(streamFrames []StreamFrame) {
-	if cap(streamFrames) == 0 || cap(streamFrames) > frameSlicePoolMaxCap {
+	if cap(streamFrames) < frameSlicePoolMinCap || cap(streamFrames) > frameSlicePoolMaxCap {
 		return
 	}
 	clear(streamFrames)
