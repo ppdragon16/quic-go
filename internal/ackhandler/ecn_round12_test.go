@@ -46,6 +46,7 @@ func TestSentPacketHandlerLossOfUnmarkedInterleavedPacketDoesNotFailECN(t *testi
 		utils.DefaultLogger,
 		nil,
 	)
+	sph.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
 	tr := sph.ecnTracker.(*ecnTracker)
 
 	// Send 10 ECT0 testing packets with an unmarked (ECNNon) interleaved packet
