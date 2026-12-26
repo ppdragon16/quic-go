@@ -133,16 +133,31 @@ func newConnection(
 	logger *slog.Logger,
 	idleTimeout time.Duration,
 ) *connection {
-	c := &connection{
-		ctx:              ctx,
-		Connection:       quicConn,
-		perspective:      perspective,
-		logger:           logger,
-		idleTimeout:      idleTimeout,
-		enableDatagrams:  enableDatagrams,
-		decoder:          qpack.NewDecoder(),
-		receivedSettings: make(chan struct{}),
-	}
+	c := &connection{}
+	initConnection(c, ctx, quicConn, enableDatagrams, perspective, logger, idleTimeout)
+	return c
+}
+
+// initConnection initializes c in place so callers embedding connection by
+// value (ClientConn) never copy streamMx or capture a temporary pointer in
+// context.AfterFunc / idleTimer callbacks.
+func initConnection(
+	c *connection,
+	ctx context.Context,
+	quicConn quic.Connection,
+	enableDatagrams bool,
+	perspective protocol.Perspective,
+	logger *slog.Logger,
+	idleTimeout time.Duration,
+) {
+	c.ctx = ctx
+	c.Connection = quicConn
+	c.perspective = perspective
+	c.logger = logger
+	c.idleTimeout = idleTimeout
+	c.enableDatagrams = enableDatagrams
+	c.decoder = qpack.NewDecoder()
+	c.receivedSettings = make(chan struct{})
 	if enableDatagrams {
 		c.streams = make(map[protocol.StreamID]*datagrammer)
 		if ctx != nil && ctx.Done() != nil {
@@ -159,7 +174,6 @@ func newConnection(
 		gen := c.idleTimerGen
 		c.idleTimer = time.AfterFunc(idleTimeout, func() { c.onIdleTimer(gen) })
 	}
-	return c
 }
 
 func (c *connection) onIdleTimer(gen uint64) {

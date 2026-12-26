@@ -93,7 +93,8 @@ func newClientConn(
 		c.maxResponseHeaderBytes = uint64(maxResponseHeaderBytes)
 	}
 	c.requestWriter = newRequestWriter()
-	c.connection = *newConnection(
+	initConnection(
+		&c.connection,
 		conn.Context(),
 		conn,
 		c.enableDatagrams,
