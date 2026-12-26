@@ -179,9 +179,9 @@ type connection struct {
 	earlyConnReadyChan   chan struct{}
 	earlyConnReadyClosed bool
 	sentFirstPacket      bool
-	droppedInitialKeys bool
-	handshakeComplete  bool
-	handshakeConfirmed bool
+	droppedInitialKeys   bool
+	handshakeComplete    bool
+	handshakeConfirmed   bool
 
 	receivedRetry       bool
 	versionNegotiated   bool
@@ -910,6 +910,9 @@ func (s *connection) handleHandshakeComplete(now time.Time) error {
 
 	s.connIDManager.SetHandshakeComplete()
 	s.connIDGenerator.SetHandshakeComplete()
+	if sm, ok := s.streamsMap.(*streamsMap); ok {
+		sm.setHandshakeComplete()
+	}
 
 	if s.tracer != nil && s.tracer.ChoseALPN != nil {
 		s.tracer.ChoseALPN(s.cryptoStreamHandler.ConnectionState().NegotiatedProtocol)
@@ -2744,15 +2747,14 @@ func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 		return errors.New("datagram support disabled")
 	}
 
-	f := wire.GetDatagramFrame()
-	f.DataLenPresent = true
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
 	maxFrameSize := min(params.MaxDatagramFrameSize, protocol.ByteCount(s.maxPayloadSizeEstimate.Load()))
-	maxDataLen := f.MaxDataLen(maxFrameSize, s.version)
+	var df wire.DatagramFrame
+	df.DataLenPresent = true
+	maxDataLen := df.MaxDataLen(maxFrameSize, s.version)
 	totalLen := len(prefix) + len(p)
 	if maxFrameSize < 2 || protocol.ByteCount(totalLen) > maxDataLen {
-		wire.PutDatagramFrame(f)
 		errMax := int64(maxDataLen)
 		if maxFrameSize < 2 {
 			errMax = -1
@@ -2761,6 +2763,8 @@ func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 			MaxDataLen: errMax,
 		}
 	}
+	f := wire.GetDatagramFrame()
+	f.DataLenPresent = true
 	f.Data = quicpool.GetBuffer(totalLen)
 	n := copy(f.Data, prefix)
 	copy(f.Data[n:], p)

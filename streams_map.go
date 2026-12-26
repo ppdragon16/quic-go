@@ -67,6 +67,18 @@ type StreamLimitReachedError struct{}
 
 func (e StreamLimitReachedError) Error() string { return "too many open streams" }
 
+const (
+	// resetStateMayReset indicates a client streamsMap whose initial (0-RTT)
+	// maps may still be reset via ResetFor0RTT.
+	resetStateMayReset uint32 = iota
+	// resetStateSettled indicates handshake completion (or server perspective):
+	// ResetFor0RTT will never run, so stream callbacks bypass resetMu lock-free.
+	resetStateSettled
+	// resetStateRejected indicates ResetFor0RTT ran: stale gen-0 callbacks are
+	// dropped lock-free, and post-reset maps invoke m.sender directly.
+	resetStateRejected
+)
+
 type streamsMap struct {
 	ctx         context.Context // not used for cancellations, but carries the values associated with the connection
 	perspective protocol.Perspective
@@ -78,63 +90,98 @@ type streamsMap struct {
 	queueControlFrame func(wire.Frame)
 	newFlowController func(protocol.StreamID) flowcontrol.StreamFlowController
 
-	mutex               sync.Mutex
-	// resetMu serializes ResetFor0RTT against resetGuardSender callbacks so
-	// no stale 0-RTT stream callback can interleave with or outlive map reset.
+	mutex sync.Mutex
+	// resetMu serializes ResetFor0RTT against gen-0 resetGuardSender callbacks
+	// while resetState == resetStateMayReset.
 	resetMu             sync.RWMutex
+	resetState          atomic.Uint32
 	outgoingBidiStreams *outgoingStreamsMap[streamI]
 	outgoingUniStreams  *outgoingStreamsMap[sendStreamI]
 	incomingBidiStreams *incomingStreamsMap[streamI]
 	incomingUniStreams  *incomingStreamsMap[receiveStreamI]
 	capabilityCallback  func(n int64)
 	reset               bool
-	gen                 atomic.Uint64
 }
 
-// resetGuardSender drops stale streamSender callbacks from streams created
-// before ResetFor0RTT so they cannot race with map teardown, delete 1-RTT
-// streams, or enqueue obsolete 0-RTT frames into the framer.
+// resetGuardSender guards client gen-0 streams created before handshake
+// completion against a concurrent ResetFor0RTT. Once the handshake completes
+// (resetStateSettled) or 0-RTT is rejected (resetStateRejected), callbacks
+// take a lock-free atomic fast path without touching resetMu.
 type resetGuardSender struct {
 	streamSender
-	sm  *streamsMap
-	gen uint64
+	sm *streamsMap
 }
 
 func (g resetGuardSender) onHasConnectionData() {
+	switch g.sm.resetState.Load() {
+	case resetStateSettled:
+		g.streamSender.onHasConnectionData()
+		return
+	case resetStateRejected:
+		return
+	}
 	g.sm.resetMu.RLock()
-	if g.sm.gen.Load() == g.gen {
+	if g.sm.resetState.Load() != resetStateRejected {
 		g.streamSender.onHasConnectionData()
 	}
 	g.sm.resetMu.RUnlock()
 }
 
 func (g resetGuardSender) onHasStreamData(id protocol.StreamID, str sendStreamI) {
+	switch g.sm.resetState.Load() {
+	case resetStateSettled:
+		g.streamSender.onHasStreamData(id, str)
+		return
+	case resetStateRejected:
+		return
+	}
 	g.sm.resetMu.RLock()
-	if g.sm.gen.Load() == g.gen {
+	if g.sm.resetState.Load() != resetStateRejected {
 		g.streamSender.onHasStreamData(id, str)
 	}
 	g.sm.resetMu.RUnlock()
 }
 
 func (g resetGuardSender) updateStreamPriority(id protocol.StreamID) {
+	switch g.sm.resetState.Load() {
+	case resetStateSettled:
+		g.streamSender.updateStreamPriority(id)
+		return
+	case resetStateRejected:
+		return
+	}
 	g.sm.resetMu.RLock()
-	if g.sm.gen.Load() == g.gen {
+	if g.sm.resetState.Load() != resetStateRejected {
 		g.streamSender.updateStreamPriority(id)
 	}
 	g.sm.resetMu.RUnlock()
 }
 
 func (g resetGuardSender) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
+	switch g.sm.resetState.Load() {
+	case resetStateSettled:
+		g.streamSender.onHasStreamControlFrame(id, str)
+		return
+	case resetStateRejected:
+		return
+	}
 	g.sm.resetMu.RLock()
-	if g.sm.gen.Load() == g.gen {
+	if g.sm.resetState.Load() != resetStateRejected {
 		g.streamSender.onHasStreamControlFrame(id, str)
 	}
 	g.sm.resetMu.RUnlock()
 }
 
 func (g resetGuardSender) onStreamCompleted(id protocol.StreamID) {
+	switch g.sm.resetState.Load() {
+	case resetStateSettled:
+		g.streamSender.onStreamCompleted(id)
+		return
+	case resetStateRejected:
+		return
+	}
 	g.sm.resetMu.RLock()
-	if g.sm.gen.Load() == g.gen {
+	if g.sm.resetState.Load() != resetStateRejected {
 		g.streamSender.onStreamCompleted(id)
 	}
 	g.sm.resetMu.RUnlock()
@@ -162,12 +209,22 @@ func newStreamsMap(
 		sender:                 sender,
 		capabilityCallback:     capabilityCallback,
 	}
+	if perspective == protocol.PerspectiveServer {
+		m.resetState.Store(resetStateSettled)
+	}
 	m.initMaps()
 	return m
 }
 
+func (m *streamsMap) setHandshakeComplete() {
+	m.resetState.CompareAndSwap(resetStateMayReset, resetStateSettled)
+}
+
 func (m *streamsMap) initMaps() {
-	sender := resetGuardSender{streamSender: m.sender, sm: m, gen: m.gen.Load()}
+	sender := m.sender
+	if m.resetState.Load() == resetStateMayReset {
+		sender = resetGuardSender{streamSender: m.sender, sm: m}
+	}
 	m.outgoingBidiStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeBidi,
 		func(num protocol.StreamNum) streamI {
@@ -413,7 +470,7 @@ func (m *streamsMap) ResetFor0RTT() {
 	m.resetMu.Lock()
 	m.mutex.Lock()
 	m.reset = true
-	m.gen.Add(1)
+	m.resetState.Store(resetStateRejected)
 	oldOutBidi := m.outgoingBidiStreams
 	oldOutUni := m.outgoingUniStreams
 	oldInBidi := m.incomingBidiStreams

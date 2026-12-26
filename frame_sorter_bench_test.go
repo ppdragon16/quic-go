@@ -20,7 +20,6 @@ type sorterBench interface {
 var sorterFactories = map[string]func() sorterBench{
 	"v1_map":   func() sorterBench { return newFrameSorter() },
 	"v2_chunk": func() sorterBench { return newFrameSorter2() },
-	"v3_slice": func() sorterBench { return newFrameSorterSlice() },
 }
 
 // ── Frame generators ───────────────────────────────────────────────────────

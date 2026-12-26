@@ -119,8 +119,7 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 		return nil
 	}
 	h.ackElicitingPacketsReceivedSinceLastAck++
-	isMissing := h.isMissing(pn)
-	if !h.ackQueued && h.shouldQueueACK(pn, ecn, isMissing) {
+	if !h.ackQueued && h.shouldQueueACK(pn, ecn, h.isMissing(pn)) {
 		h.ackQueued = true
 		h.ackAlarm = time.Time{} // cancel the ack alarm
 	}

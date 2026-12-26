@@ -64,6 +64,10 @@ func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, i
 		dataLen = uint64(len(b))
 	}
 
+	if offset+dataLen > uint64(protocol.MaxByteCount) {
+		return nil, 0, errors.New("stream data overflows maximum offset")
+	}
+
 	frame := GetStreamFrame()
 	frame.StreamID = protocol.StreamID(streamID)
 	frame.Offset = protocol.ByteCount(offset)
@@ -73,12 +77,6 @@ func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, i
 	if dataLen > 0 {
 		frame.Data = quicpool.GetBuffer(int(dataLen))
 		copy(frame.Data, b)
-	}
-	if frame.Offset+frame.DataLen() > protocol.MaxByteCount {
-		// Return the pooled frame (and its Data buffer), or every malformed
-		// offset-overflow packet silently drains one object from the pool.
-		putStreamFrame(frame)
-		return nil, 0, errors.New("stream data overflows maximum offset")
 	}
 	return frame, startLen - len(b) + int(dataLen), nil
 }

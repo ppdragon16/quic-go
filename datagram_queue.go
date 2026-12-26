@@ -33,18 +33,11 @@ const (
 // before dropping the datagram and returning ErrDatagramQueueFullTimeout. It
 // is a var so tests can shorten the wait.
 //
-// The timer measures the length of a *zero-drain* stall: every datagram that
-// is dequeued (h.sent) resets it, so slow-but-steady backpressure never trips
-// it — only a queue that stays full with nothing sent for the whole interval
-// does. Note that congestion-limited packing never drains this queue at all:
-// SendAck packs an ACK-only packet, and composeNextPacket returns before the
-// DATAGRAM handling, so a peer that stops ACKing leaves a full queue undrained
-// while the retransmission timeout backs off (each PTO doubles the interval).
-// The timeout is therefore both the bound on a black-holed path and the bound
-// on how long the writing goroutine blocks; 5s stays above a transient
-// congestion burst (cwnd collapse and recovery are RTT-scale) and well below
-// the 30s idle timeout (see hy2 defaultMaxIdleTimeout), which is receive-side
-// and masked by keep-alives while the peer is reachable.
+// The timeout is an absolute deadline from the first blocked wait (never reset
+// by partial dequeue notifications) so a chronically full queue or black-holed
+// path cannot park a sender indefinitely. 5s stays above a transient congestion
+// burst (cwnd collapse and recovery are RTT-scale) and well below the 30s idle
+// timeout.
 var datagramSendQueueFullTimeout = 5 * time.Second
 
 // ErrDatagramQueueFullTimeout is returned by Add when the send queue stayed
@@ -109,7 +102,6 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	// Absolute deadline from the first blocked wait; the timer is created
 	// once and never reset, so dequeue notifications cannot extend the
 	// wait. Stopped in defer on the way out.
-	var deadline time.Time
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -170,9 +162,8 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		h.sendWaiters.Add(1)
 		h.sendMx.Unlock()
 
-		if deadline.IsZero() {
-			deadline = time.Now().Add(datagramSendQueueFullTimeout)
-			timer = time.NewTimer(time.Until(deadline))
+		if timer == nil {
+			timer = time.NewTimer(datagramSendQueueFullTimeout)
 		}
 
 		select {

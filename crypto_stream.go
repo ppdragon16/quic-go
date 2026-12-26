@@ -74,7 +74,6 @@ func (s *baseCryptoStream) Finish() error {
 	s.finished = true
 	s.writeBuf = nil
 	s.queue.Release()
-	s.queue.queue.buf = nil
 	return nil
 }
 

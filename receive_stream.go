@@ -274,11 +274,7 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		bytesRead += m
 
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
-			s.currentFrame = nil
-			if s.currentFrameFrame != nil {
-				s.currentFrameFrame.PutBack()
-				s.currentFrameFrame = nil
-			}
+			s.releaseBufferedFrames()
 			s.errorRead = true
 			retErr = io.EOF
 			break
@@ -390,7 +386,7 @@ func (s *receiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now time.
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
-	if s.cancelledLocally || s.cancelledRemotely {
+	if s.cancelledLocally || s.cancelledRemotely || s.errorRead {
 		frame.PutBack()
 		return nil
 	}

@@ -285,17 +285,9 @@ type ringPool[T any] struct {
 	byteSize  int
 }
 
-// spoolPool returns the current overflow pool. The pointer is swapped when an
-// idle release drops the cache, so a concurrent operation may still be using
-// the old pool; that pool becomes unreachable and is reclaimed by the GC.
+// spoolPool returns the current overflow pool. The pointer is initialized in
+// newRingPool and only swapped for another non-nil *sync.Pool in clear().
 func (p *ringPool[T]) spoolPool() *sync.Pool {
-	if sp := p.spool.Load(); sp != nil {
-		return sp
-	}
-	sp := &sync.Pool{}
-	if p.spool.CompareAndSwap(nil, sp) {
-		return sp
-	}
 	return p.spool.Load()
 }
 
@@ -425,9 +417,10 @@ func (p *ringPool[T]) getBatch(dst []T) {
 	if filled == len(dst) {
 		return
 	}
+	spool := p.spoolPool()
 	var poolHits, allocs uint64
 	for i := filled; i < len(dst); i++ {
-		if v := p.spoolPool().Get(); v != nil {
+		if v := spool.Get(); v != nil {
 			dst[i] = v.(T)
 			poolHits++
 		} else {
@@ -487,20 +480,22 @@ func (p *ringPool[T]) putBatch(src []T) {
 			pushed += s.tryPutBatch(src[pushed:], nowTick)
 		}
 	}
-	for i := pushed; i < len(src); i++ {
+	if pushed < len(src) {
 		spool := p.spoolPool()
-		if !home.tryPut(src[i], nowTick, spool) {
-			// Home shard is full with a non-expired head; send all remaining
-			// entries directly to the overflow pool without re-locking home.mu.
-			for j := i; j < len(src); j++ {
-				spool.Put(src[j])
+		for i := pushed; i < len(src); i++ {
+			if !home.tryPut(src[i], nowTick, &p.spool) {
+				// Home shard is full with a non-expired head; send all remaining
+				// entries directly to the overflow pool without re-locking home.mu.
+				for j := i; j < len(src); j++ {
+					spool.Put(src[j])
+				}
+				return
 			}
-			return
 		}
 	}
 }
 
-func (s *ringShard[T]) tryPut(v T, nowTick uint64, spool *sync.Pool) bool {
+func (s *ringShard[T]) tryPut(v T, nowTick uint64, spool *atomic.Pointer[sync.Pool]) bool {
 	s.mu.Lock()
 	if s.n == len(s.buf) {
 		// Ring full. Reuse the head slot only if its entry has already
@@ -513,7 +508,7 @@ func (s *ringShard[T]) tryPut(v T, nowTick uint64, spool *sync.Pool) bool {
 			s.buf[s.head] = ringEntry[T]{v: v, putTick: nowTick}
 			s.head = (s.head + 1) & s.mask
 			s.mu.Unlock()
-			spool.Put(evicted)
+			spool.Load().Put(evicted)
 			s.demoted.Add(1)
 			return true
 		}
@@ -534,18 +529,17 @@ func (p *ringPool[T]) put(v T) {
 	home.puts.Add(1)
 	nowTick := poolCoarseTick.Load()
 
-	spool := p.spoolPool()
-	if home.tryPut(v, nowTick, spool) {
+	if home.tryPut(v, nowTick, &p.spool) {
 		return
 	}
 	nShards := len(p.shards)
 	for off := 1; off < nShards; off++ {
 		s := &p.shards[(homeIdx+off)&int(p.shardMask)]
-		if int(s.nAtomic.Load()) < len(s.buf) && s.tryPut(v, nowTick, spool) {
+		if int(s.nAtomic.Load()) < len(s.buf) && s.tryPut(v, nowTick, &p.spool) {
 			return
 		}
 	}
-	spool.Put(v)
+	p.spoolPool().Put(v)
 }
 
 // sweep demotes entries that have sat idle for more than poolTTLTicks from each

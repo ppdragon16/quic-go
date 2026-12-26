@@ -3,7 +3,6 @@ package quic
 import (
 	"bytes"
 	"net"
-	"net/netip"
 	"slices"
 	"sync/atomic"
 
@@ -28,8 +27,6 @@ type sendConn interface {
 type resolvedRemote struct {
 	addr          net.Addr
 	udpAddr       *net.UDPAddr
-	key           netip.AddrPort
-	hasKey        bool
 	saBuf         [28]byte
 	salen         int
 	isIPv4        bool
@@ -333,25 +330,17 @@ func (c *sconn) setRemotePath(addr net.Addr, info packetInfo) {
 		return
 	}
 	prev := c.remote.Load()
-	if prev != nil && prev.info == info {
-		if prev.udpAddr != nil {
-			if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil &&
-				udpAddr.Port == prev.udpAddr.Port &&
-				udpAddr.Zone == prev.udpAddr.Zone &&
-				bytes.Equal(udpAddr.IP, prev.udpAddr.IP) {
-				return
-			}
-		}
-		if key, comparable := addrPortKey(addr); comparable && prev.hasKey && prev.key == key {
+	if prev != nil && prev.info == info && prev.udpAddr != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil &&
+			udpAddr.Port == prev.udpAddr.Port &&
+			udpAddr.Zone == prev.udpAddr.Zone &&
+			(bytes.Equal(udpAddr.IP, prev.udpAddr.IP) || udpAddr.IP.Equal(prev.udpAddr.IP)) {
 			return
 		}
 	}
-	key, comparable := addrPortKey(addr)
 	owned := ownedNetAddr(addr)
 	rem := &resolvedRemote{
 		addr:          owned,
-		key:           key,
-		hasKey:        comparable,
 		info:          info,
 		packetInfoOOB: buildPacketInfoOOB(info),
 		localAddr:     resolveLocalAddr(c.localAddr, info),
@@ -362,21 +351,6 @@ func (c *sconn) setRemotePath(addr net.Addr, info packetInfo) {
 		rem.saBuf, rem.salen, rem.isIPv4 = preMarshalSockaddr(udpAddr, isIPv6Sock)
 	}
 	c.remote.Store(rem)
-}
-
-// addrPortKey extracts a comparable key from a net.Addr. Addresses with a zone
-// (link-local IPv6) are not comparable by this key and always take the copying
-// path.
-func addrPortKey(addr net.Addr) (netip.AddrPort, bool) {
-	udpAddr, ok := addr.(*net.UDPAddr)
-	if !ok || udpAddr == nil || udpAddr.Zone != "" {
-		return netip.AddrPort{}, false
-	}
-	ip, ok := netip.AddrFromSlice(udpAddr.IP)
-	if !ok || udpAddr.Port < 0 || udpAddr.Port > 65535 {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ip.Unmap(), uint16(udpAddr.Port)), true
 }
 
 // ownedNetAddr returns addr with backing storage owned by the caller.

@@ -178,37 +178,12 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 var invalidCmsgOnceV4, invalidCmsgOnceV6 sync.Once
 
 func (c *oobConn) ReadPacket() (receivedPacket, error) {
-	if int(c.readPos) == c.msgCount { // all messages read. Read the next batch of messages.
-		n, err := c.read.read(c, int(c.readPos))
-		if n == 0 || err != nil {
-			// Reset cursor so the next read reuses the already-allocated buffers
-			// in c.buffers instead of overwriting and leaking them.
-			c.readPos = 0
-			c.msgCount = 0
-			return receivedPacket{}, err
-		}
-		c.batchTime = time.Now()
-		c.msgCount = n
-		c.readPos = 0
-	}
-
-	i := int(c.readPos)
-	payload, oob, addr := c.read.datagram(c, i)
-	buffer := c.buffers[i]
-	c.buffers[i] = nil
-	c.readPos++
-
-	p := receivedPacket{
-		remoteAddr: addr,
-		rcvTime:    c.batchTime,
-		data:       payload,
-		buffer:     buffer,
-	}
-	if err := parsePacketOOB(&p, oob); err != nil {
-		buffer.Release()
+	var buf [1]receivedPacket
+	n, err := c.ReadPackets(buf[:])
+	if err != nil || n == 0 {
 		return receivedPacket{}, err
 	}
-	return p, nil
+	return buf[0], nil
 }
 
 // ReadPackets reads up to len(dst) packets from the current recvmmsg/ReadBatch
@@ -389,6 +364,40 @@ func (c *oobConn) isIPv6Socket() bool {
 	return c.isIPv6Sock
 }
 
+func (o *sendmsgOp) reset() {
+	o.p = nil
+	o.oob = nil
+	o.sa = nil
+	o.n = 0
+	o.err = nil
+}
+
+func (c *oobConn) buildSendOOB(packetInfoOOB []byte, payloadLen int, gsoSize uint16, ecn protocol.ECN, isIPv4 bool) []byte {
+	oob := packetInfoOOB
+	if gsoSize > 0 {
+		if !c.cap.GSO {
+			panic("GSO disabled")
+		}
+		// Only request UDP GSO when the payload will actually be segmented.
+		// Some drivers/devices misbehave when UDP_SEGMENT is set for an
+		// effectively single-segment send (segment_size >= payload length).
+		if payloadLen > int(gsoSize) {
+			oob = appendUDPSegmentSizeMsg(oob, gsoSize)
+		}
+	}
+	if ecn != protocol.ECNUnsupported {
+		if !c.cap.ECN {
+			panic("tried to send an ECN-marked packet although ECN is disabled")
+		}
+		if isIPv4 {
+			oob = appendIPv4ECNMsg(oob, ecn)
+		} else {
+			oob = appendIPv6ECNMsg(oob, ecn)
+		}
+	}
+	return oob
+}
+
 // writePacketRaw is the fast TX path used by sconn when the peer sockaddr has
 // already been pre-marshaled in SetRemoteAddr and the caller owns an exclusive
 // sendmsgOp (avoiding per-packet sendmsgOpPool, marshalSockaddr, and IP.To4()).
@@ -397,27 +406,7 @@ func (c *oobConn) writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []
 		return 0, errors.New("quic: oobConn.WritePacket: address is not a *net.UDPAddr")
 	}
 
-	oob := packetInfoOOB
-	if gsoSize > 0 {
-		if !c.cap.GSO {
-			panic("GSO disabled")
-		}
-		if len(b) > int(gsoSize) {
-			oob = appendUDPSegmentSizeMsg(oob, gsoSize)
-		}
-	}
-
-	if ecn != protocol.ECNUnsupported {
-		if !c.cap.ECN {
-			panic("tried to send an ECN-marked packet although ECN is disabled")
-		}
-		if rem.isIPv4 {
-			oob = appendIPv4ECNMsg(oob, ecn)
-		} else {
-			oob = appendIPv6ECNMsg(oob, ecn)
-		}
-	}
-
+	oob := c.buildSendOOB(packetInfoOOB, len(b), gsoSize, ecn, rem.isIPv4)
 	if c.isSendThrough {
 		n, _, err := c.OOBCapablePacketConn.WriteMsgUDP(b, oob, rem.udpAddr)
 		return n, err
@@ -438,19 +427,11 @@ func (c *oobConn) writePacketRaw(b []byte, rem *resolvedRemote, packetInfoOOB []
 		op.fn = op.run
 	}
 	if err := c.rawConn.Write(op.fn); err != nil {
-		op.p = nil
-		op.oob = nil
-		op.sa = nil
-		op.n = 0
-		op.err = nil
+		op.reset()
 		return 0, err
 	}
 	n, serr := op.n, op.err
-	op.p = nil
-	op.oob = nil
-	op.sa = nil
-	op.n = 0
-	op.err = nil
+	op.reset()
 	return n, serr
 }
 
@@ -465,30 +446,7 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	}
 	isIPv4 := udpAddr.IP.To4() != nil
 
-	oob := packetInfoOOB
-	if gsoSize > 0 {
-		if !c.capabilities().GSO {
-			panic("GSO disabled")
-		}
-		// Only request UDP GSO when the payload will actually be segmented.
-		// Some drivers/devices misbehave when UDP_SEGMENT is set for an
-		// effectively single-segment send (segment_size >= payload length).
-		if len(b) > int(gsoSize) {
-			oob = appendUDPSegmentSizeMsg(oob, gsoSize)
-		}
-	}
-
-	if ecn != protocol.ECNUnsupported {
-		if !c.capabilities().ECN {
-			panic("tried to send an ECN-marked packet although ECN is disabled")
-		}
-		if isIPv4 {
-			oob = appendIPv4ECNMsg(oob, ecn)
-		} else {
-			oob = appendIPv6ECNMsg(oob, ecn)
-		}
-	}
-
+	oob := c.buildSendOOB(packetInfoOOB, len(b), gsoSize, ecn, isIPv4)
 	if c.isSendThrough {
 		// The conn transforms datagrams (obfuscation): it owns the send. n
 		// counts the plaintext bytes, matching what the raw path returns.
@@ -505,27 +463,18 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	op.oob = oob
 	var err error
 	if op.salen, err = marshalSockaddrForSocket(op.saBuf[:], udpAddr, isIPv4, c.isIPv6Sock); err != nil {
-		op.p = nil
-		op.oob = nil
+		op.reset()
 		sendmsgOpPool.Put(op)
 		return 0, err
 	}
 	op.sa = op.saBuf[:op.salen]
 	if err = c.rawConn.Write(op.fn); err != nil {
-		op.p = nil
-		op.oob = nil
-		op.sa = nil
-		op.n = 0
-		op.err = nil
+		op.reset()
 		sendmsgOpPool.Put(op)
 		return 0, err
 	}
 	n, serr := op.n, op.err
-	op.p = nil
-	op.oob = nil
-	op.sa = nil
-	op.n = 0
-	op.err = nil
+	op.reset()
 	sendmsgOpPool.Put(op)
 	return n, serr
 }

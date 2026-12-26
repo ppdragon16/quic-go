@@ -2,7 +2,6 @@ package quic
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -14,9 +13,8 @@ const defaultBufferPoolReleaseDelay = 30 * time.Second
 var bufferPoolReleaseDelay = defaultBufferPoolReleaseDelay
 
 var (
-	activeQUICConnections atomic.Int64
-
 	bufferPoolReleaseMu         sync.Mutex
+	activeQUICConnections       int64
 	bufferPoolReleaseTimer      *time.Timer
 	bufferPoolReleaseGeneration uint64
 )
@@ -26,7 +24,7 @@ var (
 // is cancelled: its buffers are not idle cache.
 func quicConnectionStarted() {
 	bufferPoolReleaseMu.Lock()
-	activeQUICConnections.Add(1)
+	activeQUICConnections++
 	bufferPoolReleaseGeneration++
 	if bufferPoolReleaseTimer != nil {
 		bufferPoolReleaseTimer.Stop()
@@ -40,8 +38,8 @@ func quicConnectionStarted() {
 // pools. A connection starting before the timer fires invalidates the timer.
 func quicConnectionEnded() {
 	bufferPoolReleaseMu.Lock()
-	remaining := activeQUICConnections.Add(-1)
-	if remaining != 0 {
+	activeQUICConnections--
+	if activeQUICConnections != 0 {
 		bufferPoolReleaseMu.Unlock()
 		return
 	}
@@ -58,7 +56,7 @@ func quicConnectionEnded() {
 
 func releaseBufferPoolsIfIdle(generation uint64) {
 	bufferPoolReleaseMu.Lock()
-	if generation != bufferPoolReleaseGeneration || activeQUICConnections.Load() != 0 {
+	if generation != bufferPoolReleaseGeneration || activeQUICConnections != 0 {
 		bufferPoolReleaseMu.Unlock()
 		return
 	}

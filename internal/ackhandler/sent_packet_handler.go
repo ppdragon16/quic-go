@@ -484,7 +484,6 @@ func (h *sentPacketHandler) GetLowestPacketNotConfirmedAcked() protocol.PacketNu
 func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encLevel protocol.EncryptionLevel) ([]*packet, error) {
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	h.ackedPackets = h.ackedPackets[:0]
-	lowestAcked := ack.LowestAcked()
 	largestAcked := ack.LargestAcked()
 
 	var err error
@@ -496,16 +495,24 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 			ring := hist.ring
 			head := hist.head
 			mask := len(ring) - 1
-			if !ack.HasMissingRanges() {
-				start := 0
-				if lowestAcked > firstPN {
-					start = int(lowestAcked - firstPN)
+		rangeLoop:
+			for rIdx := len(ack.AckRanges) - 1; rIdx >= 0; rIdx-- {
+				ackRange := ack.AckRanges[rIdx]
+				if ackRange.Largest < firstPN {
+					continue
 				}
-				end := hist.length
-				if maxIdx := int(largestAcked-firstPN) + 1; maxIdx < end {
-					end = maxIdx
+				rStart := 0
+				if ackRange.Smallest > firstPN {
+					rStart = int(ackRange.Smallest - firstPN)
 				}
-				for i := start; i < end; i++ {
+				if rStart >= hist.length {
+					break
+				}
+				rEnd := hist.length
+				if maxIdx := int(ackRange.Largest-firstPN) + 1; maxIdx < rEnd {
+					rEnd = maxIdx
+				}
+				for i := rStart; i < rEnd; i++ {
 					p := ring[(head+i)&mask]
 					if p == nil {
 						continue
@@ -515,45 +522,20 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 							ErrorCode:    qerr.ProtocolViolation,
 							ErrorMessage: fmt.Sprintf("received an ACK for skipped packet number: %d (%s)", p.PacketNumber, encLevel),
 						}
-						break
+						break rangeLoop
 					}
 					h.ackedPackets = append(h.ackedPackets, p)
 				}
-			} else {
-			rangeLoop:
-				for rIdx := len(ack.AckRanges) - 1; rIdx >= 0; rIdx-- {
-					ackRange := ack.AckRanges[rIdx]
-					if ackRange.Largest < firstPN {
-						continue
-					}
-					rStart := 0
-					if ackRange.Smallest > firstPN {
-						rStart = int(ackRange.Smallest - firstPN)
-					}
-					if rStart >= hist.length {
-						break
-					}
-					rEnd := hist.length
-					if maxIdx := int(ackRange.Largest-firstPN) + 1; maxIdx < rEnd {
-						rEnd = maxIdx
-					}
-					for i := rStart; i < rEnd; i++ {
-						p := ring[(head+i)&mask]
-						if p == nil {
-							continue
-						}
-						if p.skippedPacket {
-							err = &qerr.TransportError{
-								ErrorCode:    qerr.ProtocolViolation,
-								ErrorMessage: fmt.Sprintf("received an ACK for skipped packet number: %d (%s)", p.PacketNumber, encLevel),
-							}
-							break rangeLoop
-						}
-						h.ackedPackets = append(h.ackedPackets, p)
-					}
-				}
 			}
 		}
+	}
+	if err != nil {
+		// Peer acknowledged a skipped packet number (ProtocolViolation). Return
+		// before removing packets or invoking OnAcked/PutBack so the connection
+		// teardown path still owns and releases all in-flight packet structs.
+		clear(h.ackedPackets)
+		h.ackedPackets = h.ackedPackets[:0]
+		return nil, err
 	}
 	if h.logger.Debug() && len(h.ackedPackets) > 0 {
 		pns := make([]protocol.PacketNumber, len(h.ackedPackets))
@@ -622,7 +604,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 	}
 	flushStreamAckBatch()
 
-	return h.ackedPackets, err
+	return h.ackedPackets, nil
 }
 
 func (h *sentPacketHandler) getLossTimeAndSpace() (time.Time, protocol.EncryptionLevel) {

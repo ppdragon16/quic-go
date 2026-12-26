@@ -353,45 +353,26 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 		}
 	}
 
-	// ── Walk from readPos to find where start falls ──
-	// Determines startsInGap and locates the first relevant chunk/index.
-	prevEnd := s.readPos
-	var startsInGap bool
+	// ── Walk from head to locate the first relevant chunk/index for start ──
 	c, idx := s.head, 0
-
 	for c != nil {
 		if start < c.first().offset {
-			startsInGap = start >= prevEnd
 			idx = 0
 			break
 		}
-		e := c.last()
-		lastEnd := e.offsetEnd()
+		lastEnd := c.last().offsetEnd()
 		if start >= lastEnd {
 			if start == lastEnd {
 				// Contiguous after this chunk's last entry.
 				idx = c.len
-				startsInGap = false
 				break
 			}
-			prevEnd = lastEnd
 			c = c.next
 			continue
 		}
 		// start is within this chunk's byte range.
 		idx = c.findOffset(start)
-		if idx < c.len && start >= c.entry(idx).offset {
-			startsInGap = false
-		} else {
-			if idx > 0 {
-				prevEnd = c.entry(idx - 1).offsetEnd()
-			}
-			startsInGap = start >= prevEnd
-		}
 		break
-	}
-	if c == nil {
-		startsInGap = start >= prevEnd
 	}
 
 	// ── Start-trim: if start is inside an entry (not at its offset) ──
@@ -399,7 +380,7 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 	pos := start
 	hasReplaced := false
 
-	if !startsInGap && c != nil && idx < c.len {
+	if c != nil && idx < c.len {
 		e := c.entry(idx)
 		if start > e.offset {
 			// start is inside this entry, not at its boundary.
@@ -437,13 +418,13 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 					oldLen := eEnd - e.offset
 					if end-pos > oldLen || (hasReplaced && end-pos == oldLen) {
 						nextC := c.next
+						pos = eEnd
+						hasReplaced = true
 						if s.removeEntry(c, idx) {
 							c = nextC
 							idx = 0
 							break // inner loop; re-enter outer with new c
 						}
-						pos += oldLen
-						hasReplaced = true
 						continue // re-check same idx (entry shifted in)
 					}
 					if !hasReplaced {
@@ -462,13 +443,13 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 			if eEnd <= end {
 				// Entry fully within range — delete it.
 				nextC := c.next
+				pos = eEnd
+				hasReplaced = true
 				if s.removeEntry(c, idx) {
 					c = nextC
 					idx = 0
 					break // inner loop; re-enter outer with new c
 				}
-				pos = eEnd
-				hasReplaced = true
 				continue
 			}
 			// Entry covers end — trim.
@@ -714,16 +695,7 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 	e := s.head.popFront()
 	s.readPos += protocol.ByteCount(len(e.Data))
 	if s.head.len == 0 {
-		old := s.head
-		s.head = s.head.next
-		if s.head != nil {
-			s.head.prev = nil
-		} else {
-			s.tail = nil
-		}
-		// Clear pointer and return empty chunk to pool.
-		old.next = nil
-		freeChunk(old)
+		s.unlinkChunk(s.head)
 	} else {
 		s.tryMergeWithNext(s.head)
 	}
@@ -740,6 +712,7 @@ func (s *frameSorter2) Release() {
 			e.frame.PutBack()
 		}
 	})
+	s.queue.buf = nil
 	for c := s.head; c != nil; {
 		next := c.next
 		for i := 0; i < c.len; i++ {

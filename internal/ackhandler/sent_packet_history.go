@@ -137,29 +137,14 @@ func (h *sentPacketHistory) Len() int {
 }
 
 func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {
-	idx, ok := h.getIndex(pn)
-	if !ok {
+	if h.length == 0 {
 		return fmt.Errorf("packet %d not found in sent packet history", pn)
 	}
-	p := h.at(idx)
-	if p.outstanding() {
-		h.numOutstanding--
-		if h.numOutstanding < 0 {
-			panic("negative number of outstanding packets")
-		}
+	touchedHead, err := h.removeBatchPacket(h.ring[h.head].PacketNumber, pn)
+	if err != nil {
+		return err
 	}
-	h.setAt(idx, nil)
-	// clean up all skipped packets directly before this packet number
-	for idx > 0 {
-		idx--
-		p := h.at(idx)
-		if p == nil || !p.skippedPacket {
-			break
-		}
-		h.setAt(idx, nil)
-		putPacket(p)
-	}
-	if idx == 0 {
+	if touchedHead {
 		h.cleanupStart()
 	}
 	if h.length > 0 && h.ring[h.head] == nil {

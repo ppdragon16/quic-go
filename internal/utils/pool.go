@@ -77,33 +77,9 @@ func shardHint(mask uintptr) int {
 
 // Get returns a pooled value, or a fresh one from newFn when empty.
 func (p *Pool[T]) Get() T {
-	v, _ := p.GetWithHit()
-	return v
-}
-
-// GetWithHit is like Get, but also reports whether the value came from the
-// pool. A false hit means newFn was called.
-func (p *Pool[T]) GetWithHit() (T, bool) {
 	nShards := len(p.shards)
 	start := shardHint(p.shardMask)
-
-	// Fast path: check home shard first for L1 cache locality.
-	if s := &p.shards[start]; s.count.Load() > 0 {
-		s.mu.Lock()
-		if n := len(s.buf); n > 0 {
-			v := s.buf[n-1]
-			var zero T
-			s.buf[n-1] = zero // do not keep a ghost reference in the backing array
-			s.buf = s.buf[:n-1]
-			s.count.Store(int32(n - 1))
-			s.mu.Unlock()
-			return v, true
-		}
-		s.mu.Unlock()
-	}
-
-	// Scan remaining shards that report non-empty count.
-	for off := 1; off < nShards; off++ {
+	for off := 0; off < nShards; off++ {
 		s := &p.shards[(start+off)&int(p.shardMask)]
 		if s.count.Load() == 0 {
 			continue
@@ -112,16 +88,15 @@ func (p *Pool[T]) GetWithHit() (T, bool) {
 		if n := len(s.buf); n > 0 {
 			v := s.buf[n-1]
 			var zero T
-			s.buf[n-1] = zero
+			s.buf[n-1] = zero // do not keep a ghost reference in the backing array
 			s.buf = s.buf[:n-1]
 			s.count.Store(int32(n - 1))
 			s.mu.Unlock()
-			return v, true
+			return v
 		}
 		s.mu.Unlock()
 	}
-
-	return p.newFn(), false
+	return p.newFn()
 }
 
 // Put returns a value to the pool. Values beyond the bound are dropped and
@@ -129,21 +104,7 @@ func (p *Pool[T]) GetWithHit() (T, bool) {
 func (p *Pool[T]) Put(v T) {
 	nShards := len(p.shards)
 	start := shardHint(p.shardMask)
-
-	// Fast path: put into home shard if it has room.
-	if s := &p.shards[start]; int(s.count.Load()) < s.max {
-		s.mu.Lock()
-		if len(s.buf) < s.max {
-			s.buf = append(s.buf, v)
-			s.count.Store(int32(len(s.buf)))
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-	}
-
-	// Spill into any other shard that has room so the full max budget is usable.
-	for off := 1; off < nShards; off++ {
+	for off := 0; off < nShards; off++ {
 		s := &p.shards[(start+off)&int(p.shardMask)]
 		if int(s.count.Load()) >= s.max {
 			continue
@@ -169,21 +130,4 @@ func (p *Pool[T]) Len() int {
 		s.mu.Unlock()
 	}
 	return total
-}
-
-// Clear drops all values currently held by the pool. Values that have been
-// checked out with Get are unaffected; values returned later will be retained
-// again subject to the pool's capacity.
-func (p *Pool[T]) Clear() {
-	for i := range p.shards {
-		s := &p.shards[i]
-		s.mu.Lock()
-		for j := range s.buf {
-			var zero T
-			s.buf[j] = zero
-		}
-		s.buf = nil
-		s.count.Store(0)
-		s.mu.Unlock()
-	}
 }
