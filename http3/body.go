@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go"
 )
@@ -79,19 +80,20 @@ type hijackableBody struct {
 	body body
 
 	// only set for the http.Response
-	// The channel is closed / callback invoked when the user is done with this response:
+	// Invoked once when the user is done with this response:
 	// either when Read() errors, or when Close() is called.
-	reqDone     chan<- struct{}
 	onReqDone   func()
+	stopCancel  func() bool
+	useCount    *atomic.Int64
 	reqDoneOnce sync.Once
 }
 
 var _ io.ReadCloser = &hijackableBody{}
 
-func newResponseBody(str *stream, contentLength int64, done chan<- struct{}) *hijackableBody {
+func newResponseBody(str *stream, contentLength int64, onReqDone func()) *hijackableBody {
 	return &hijackableBody{
-		body:    *newBody(str, contentLength),
-		reqDone: done,
+		body:      *newBody(str, contentLength),
+		onReqDone: onReqDone,
 	}
 }
 
@@ -100,14 +102,17 @@ func (r *hijackableBody) Read(b []byte) (int, error) {
 	if err != nil {
 		r.requestDone()
 	}
-	return n, maybeReplaceError(err)
+	return n, err
 }
 
 func (r *hijackableBody) requestDone() {
-	if r.reqDone != nil || r.onReqDone != nil {
+	if r.stopCancel != nil || r.useCount != nil || r.onReqDone != nil {
 		r.reqDoneOnce.Do(func() {
-			if r.reqDone != nil {
-				close(r.reqDone)
+			if r.stopCancel != nil {
+				_ = r.stopCancel()
+			}
+			if r.useCount != nil {
+				r.useCount.Add(-1)
 			}
 			if r.onReqDone != nil {
 				r.onReqDone()

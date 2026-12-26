@@ -184,6 +184,37 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 // authorityAddr returns a given authority (a host/IP, or host:port / ip:port)
 // and returns a host:port. The port 443 is added if needed.
 func authorityAddr(authority string) (addr string) {
+	// Fast path for lowercase ASCII host/IPv4 with optional numeric :port
+	// (the common DoH3 / MASQUE case). Avoids net.SplitHostPort's *net.AddrError
+	// allocation on missing port, idna.ToASCII, and net.JoinHostPort.
+	if len(authority) > 0 {
+		colon := -1
+		asciiFast := true
+		for i := 0; i < len(authority); i++ {
+			c := authority[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' {
+				continue
+			}
+			if c == ':' && colon == -1 && i > 0 && i+1 < len(authority) {
+				colon = i
+				for j := i + 1; j < len(authority); j++ {
+					if authority[j] < '0' || authority[j] > '9' {
+						asciiFast = false
+						break
+					}
+				}
+				break
+			}
+			asciiFast = false
+			break
+		}
+		if asciiFast {
+			if colon >= 0 {
+				return authority
+			}
+			return authority + ":443"
+		}
+	}
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil { // authority didn't have a port
 		port = "443"

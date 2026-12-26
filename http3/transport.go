@@ -144,12 +144,13 @@ func (t *Transport) init() error {
 	if t.QUICConfig == nil {
 		t.QUICConfig = defaultQuicConfig.Clone()
 		t.QUICConfig.EnableDatagrams = t.EnableDatagrams
+	} else {
+		t.QUICConfig = t.QUICConfig.Clone()
 	}
 	if t.EnableDatagrams && !t.QUICConfig.EnableDatagrams {
 		return errors.New("HTTP Datagrams enabled, but QUIC Datagrams disabled")
 	}
 	if len(t.QUICConfig.Versions) == 0 {
-		t.QUICConfig = t.QUICConfig.Clone()
 		t.QUICConfig.Versions = []quic.Version{protocol.SupportedVersions[0]}
 	}
 	if len(t.QUICConfig.Versions) != 1 {
@@ -215,33 +216,9 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	// Keep cl.useCount elevated until the response body finishes/closes on a
 	// successful RoundTrip so CloseIdleConnections does not kill an active stream.
 	releasedUseCount := false
-	releaseUseCount := func() {
-		if cl.useCount.Add(-1) != 0 {
-			return
-		}
-		select {
-		case <-cl.dialing:
-			return
-		default:
-		}
-		// All waiters left while the shared dial is still in progress: cancel it
-		// and evict the entry under t.mutex so no subsequent caller sees a canceled dial.
-		t.mutex.Lock()
-		if cl.useCount.Load() == 0 {
-			select {
-			case <-cl.dialing:
-			default:
-				if t.clients[hostname] == cl {
-					delete(t.clients, hostname)
-				}
-				cl.cancel()
-			}
-		}
-		t.mutex.Unlock()
-	}
 	defer func() {
 		if !releasedUseCount {
-			releaseUseCount()
+			t.releaseClientUseCount(hostname, cl)
 		}
 	}()
 
@@ -259,7 +236,7 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	var rsp *http.Response
 	var bodyHandled bool
 	if cc, ok := cl.clientConn.(*ClientConn); ok {
-		rsp, bodyHandled, err = cc.roundTripForTransport(req, releaseUseCount)
+		rsp, bodyHandled, err = cc.roundTripForTransport(req, &cl.useCount)
 	} else {
 		rsp, err = cl.clientConn.RoundTrip(req)
 	}
@@ -299,6 +276,31 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		releasedUseCount = true
 	}
 	return rsp, bodyHandled, nil
+}
+
+func (t *Transport) releaseClientUseCount(hostname string, cl *roundTripperWithCount) {
+	if cl.useCount.Add(-1) != 0 {
+		return
+	}
+	select {
+	case <-cl.dialing:
+		return
+	default:
+	}
+	// All waiters left while the shared dial is still in progress: cancel it
+	// and evict the entry under t.mutex so no subsequent caller sees a canceled dial.
+	t.mutex.Lock()
+	if cl.useCount.Load() == 0 {
+		select {
+		case <-cl.dialing:
+		default:
+			if t.clients[hostname] == cl {
+				delete(t.clients, hostname)
+			}
+			cl.cancel()
+		}
+	}
+	t.mutex.Unlock()
 }
 
 // prepareRetryRequest returns a request safe to replay on a freshly dialed

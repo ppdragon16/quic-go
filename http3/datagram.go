@@ -13,10 +13,18 @@ const maxQuarterStreamID = 1<<60 - 1
 const streamDatagramQueueLen = 32
 
 type datagrammer struct {
+	// Production path: embedded connection + inline quarter-stream-ID prefix
+	// avoids per-stream closure, prefix-slice, and channel allocations.
+	conn         *connection
+	prefixSender prefixDatagramSender
+	prefixBuf    [8]byte
+	prefixLen    uint8
+
+	// Fallback callbacks used by unit tests (newDatagrammer).
 	sendDatagram func([]byte) error
 	release      func([]byte)
 
-	hasData chan struct{}
+	hasData chan struct{} // lazily allocated when Receive blocks; guarded by mx
 	queue   ringbuffer.RingBuffer[[]byte]
 
 	mx         sync.Mutex
@@ -26,14 +34,13 @@ type datagrammer struct {
 }
 
 func newDatagrammer(sendDatagram func([]byte) error, release ...func([]byte)) *datagrammer {
-	rel := func([]byte) {}
-	if len(release) > 0 && release[0] != nil {
+	var rel func([]byte)
+	if len(release) > 0 {
 		rel = release[0]
 	}
 	return &datagrammer{
 		sendDatagram: sendDatagram,
 		release:      rel,
-		hasData:      make(chan struct{}, 1),
 	}
 }
 
@@ -42,7 +49,7 @@ func (d *datagrammer) SetReceiveError(err error) {
 	defer d.mx.Unlock()
 
 	d.receiveErr = err
-	d.signalHasData()
+	d.signalHasDataLocked()
 }
 
 func (d *datagrammer) SetSendError(err error) {
@@ -56,6 +63,12 @@ func (d *datagrammer) SetSendError(err error) {
 func (d *datagrammer) Send(b []byte) error {
 	if errPtr := d.sendErr.Load(); errPtr != nil {
 		return *errPtr
+	}
+	if d.prefixSender != nil {
+		return d.prefixSender.SendDatagramWithPrefix(d.prefixBuf[:d.prefixLen], b)
+	}
+	if d.conn != nil {
+		return d.conn.sendDatagramWithPrefix(d.prefixBuf[:d.prefixLen], b)
 	}
 	return d.sendDatagram(b)
 }
@@ -74,12 +87,21 @@ func (d *datagrammer) releaseQueued() {
 		}
 	}
 	d.mx.Unlock()
-	for _, b := range queued {
-		d.release(b)
+	if d.conn != nil {
+		for _, b := range queued {
+			d.conn.ReleaseDatagram(b)
+		}
+	} else if d.release != nil {
+		for _, b := range queued {
+			d.release(b)
+		}
 	}
 }
 
-func (d *datagrammer) signalHasData() {
+func (d *datagrammer) signalHasDataLocked() {
+	if d.hasData == nil {
+		return
+	}
 	select {
 	case d.hasData <- struct{}{}:
 	default:
@@ -103,7 +125,7 @@ func (d *datagrammer) enqueue(data []byte) bool {
 		return false
 	}
 	d.queue.PushBack(data)
-	d.signalHasData()
+	d.signalHasDataLocked()
 	return true
 }
 
@@ -119,12 +141,16 @@ start:
 		d.mx.Unlock()
 		return nil, receiveErr
 	}
+	if d.hasData == nil {
+		d.hasData = make(chan struct{}, 1)
+	}
+	ch := d.hasData
 	d.mx.Unlock()
 
 	select {
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
-	case <-d.hasData:
+	case <-ch:
 	}
 	goto start
 }

@@ -60,7 +60,7 @@ func TestClientDoRequestCancelsStreamOnSendHeaderError(t *testing.T) {
 
 	cc := &ClientConn{
 		requestWriter: newRequestWriter(),
-		decoder:       qpack.NewDecoder(),
+		connection:    connection{decoder: qpack.NewDecoder()},
 	}
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
@@ -103,7 +103,7 @@ func TestClientDoRequestCancelsStreamOnTooMany1xx(t *testing.T) {
 
 	cc := &ClientConn{
 		requestWriter: newRequestWriter(),
-		decoder:       qpack.NewDecoder(),
+		connection:    connection{decoder: qpack.NewDecoder()},
 	}
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),
@@ -211,7 +211,7 @@ func TestReadResponseResetsTrailerAndUncompressedAfter1xx(t *testing.T) {
 
 	cc := &ClientConn{
 		requestWriter: newRequestWriter(),
-		decoder:       qpack.NewDecoder(),
+		connection:    connection{decoder: qpack.NewDecoder()},
 	}
 	str := newRequestStream(
 		newStream(qstr, nil, nil, func(io.Reader, uint64) error { return nil }),

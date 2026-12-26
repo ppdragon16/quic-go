@@ -163,7 +163,7 @@ var _ = Describe("Request Stream", func() {
 		str = newRequestStream(
 			newStream(qstr, newConnection(context.Background(), conn, false, protocol.PerspectiveClient, nil, 0), nil, func(r io.Reader, u uint64) error { return nil }),
 			requestWriter,
-			make(chan struct{}),
+			nil,
 			qpack.NewDecoder(),
 			true,
 			uint64(math.MaxInt),

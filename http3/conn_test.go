@@ -454,7 +454,7 @@ var _ = Describe("Connection", func() {
 			testErr := errors.New("test error")
 			qconn.EXPECT().SendDatagram(expected).Return(testErr)
 
-			Expect(conn.sendDatagram(strID, []byte("foobar"))).To(MatchError(testErr))
+			Expect(conn.newStreamDatagrammer(strID).Send([]byte("foobar"))).To(MatchError(testErr))
 		})
 	})
 })

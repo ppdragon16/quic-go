@@ -23,10 +23,6 @@ type HTTPStreamer interface {
 	HTTPStream() Stream
 }
 
-// The maximum length of an encoded HTTP/3 frame header is 16:
-// The frame has a type and length field, both QUIC varints (maximum 8 bytes in length)
-const frameHeaderLen = 16
-
 const maxSmallResponseSize = 4096
 
 const maxPooledHeaderBufCap = 64 << 10
@@ -75,6 +71,7 @@ type responseWriter struct {
 	// and automatically add the Content-Length header
 	smallResponseBuf []byte
 	scratch          *responseScratch
+	poolScratch      bool
 
 	contentLen     int64 // if handler set valid Content-Length header
 	numWritten     int64 // bytes written
@@ -112,19 +109,27 @@ var responseScratchPool = sync.Pool{
 
 // acquireResponseWriter allocates a fresh responseWriter and http.Header per
 // request (so retaining w.Header() after ServeHTTP returns never aliases a
-// future request) while pooling internal non-escaping framing/buffering slices.
+// future request) while lazily pooling internal non-escaping framing/buffering
+// slices on first body write so hijacked streams (e.g. MASQUE) never leak a
+// pooled responseScratch.
 func acquireResponseWriter(str *stream, conn Connection, isHead bool, logger *slog.Logger) *responseWriter {
-	sc := responseScratchPool.Get().(*responseScratch)
 	return &responseWriter{
-		str:              str,
-		conn:             conn,
-		header:           make(http.Header, 8),
-		buf:              sc.buf[:0],
-		smallResponseBuf: sc.smallResponseBuf[:0],
-		scratch:          sc,
-		contentLen:       -1,
-		isHead:           isHead,
-		logger:           logger,
+		str:         str,
+		conn:        conn,
+		header:      make(http.Header, 8),
+		poolScratch: true,
+		contentLen:  -1,
+		isHead:      isHead,
+		logger:      logger,
+	}
+}
+
+func (w *responseWriter) ensureScratch() {
+	if w.poolScratch && w.scratch == nil {
+		sc := responseScratchPool.Get().(*responseScratch)
+		w.scratch = sc
+		w.buf = sc.buf[:0]
+		w.smallResponseBuf = sc.smallResponseBuf[:0]
 	}
 }
 
@@ -246,8 +251,11 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		// Buffer small responses.
 		// This allows us to automatically set the Content-Length field.
 		if len(w.smallResponseBuf)+len(p) < maxSmallResponseSize {
-			w.smallResponseBuf = append(w.smallResponseBuf, p...)
-			w.numWritten += int64(len(p))
+			if len(p) > 0 {
+				w.ensureScratch()
+				w.smallResponseBuf = append(w.smallResponseBuf, p...)
+				w.numWritten += int64(len(p))
+			}
 			return len(p), nil
 		}
 	}
@@ -333,69 +341,41 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	if l == 0 {
 		return 0, nil
 	}
+	// Once w.headerWritten is true, w.smallResponseBuf has already been flushed
+	// (or w.writeBroken was set), so l > 0 guarantees len(p) > 0.
+	w.ensureScratch()
 	df := &dataFrame{Length: l}
 	w.buf = df.Append(w.buf[:0])
 	hdrLen := len(w.buf)
-	if len(w.smallResponseBuf) == 0 && len(p) > 0 {
-		// Coalesce DATA frame header + first MTU chunk into reusable w.buf
-		// (capped to MaxPacketBufferSize) instead of a local array that
-		// escapes to the heap across the quic.Stream.Write interface call.
-		chunk := min(len(p), protocol.MaxPacketBufferSize-hdrLen)
-		w.buf = append(w.buf, p[:chunk]...)
-		written, err := w.str.writeUnframed(w.buf)
-		if err != nil {
-			rerr := maybeReplaceError(err)
-			if written > 0 {
-				w.writeBroken = true
-				w.writeErr = rerr
-			}
-			writtenP := 0
-			if written > hdrLen {
-				writtenP = min(written-hdrLen, chunk)
-			}
-			return writtenP, rerr
-		}
-		if chunk < len(p) {
-			n2, err := w.str.writeUnframed(p[chunk:])
-			if err != nil {
-				rerr := maybeReplaceError(err)
-				w.writeBroken = true
-				w.writeErr = rerr
-				return chunk + n2, rerr
-			}
-			return chunk + n2, nil
-		}
-		return chunk, nil
-	}
-	if written, err := w.str.writeUnframed(w.buf); err != nil {
+	// Coalesce DATA frame header + first MTU chunk into reusable w.buf
+	// (capped to MaxPacketBufferSize) instead of a local array that
+	// escapes to the heap across the quic.Stream.Write interface call.
+	chunk := min(len(p), protocol.MaxPacketBufferSize-hdrLen)
+	w.buf = append(w.buf, p[:chunk]...)
+	written, err := w.str.writeUnframed(w.buf)
+	if err != nil {
 		rerr := maybeReplaceError(err)
 		if written > 0 {
 			w.writeBroken = true
 			w.writeErr = rerr
 		}
-		return 0, rerr
-	}
-	if len(w.smallResponseBuf) > 0 {
-		if _, err := w.str.writeUnframed(w.smallResponseBuf); err != nil {
-			rerr := maybeReplaceError(err)
-			w.writeBroken = true
-			w.writeErr = rerr
-			return 0, rerr
+		writtenP := 0
+		if written > hdrLen {
+			writtenP = min(written-hdrLen, chunk)
 		}
-		w.smallResponseBuf = w.smallResponseBuf[:0]
+		return writtenP, rerr
 	}
-	var n int
-	if len(p) > 0 {
-		var err error
-		n, err = w.str.writeUnframed(p)
+	if chunk < len(p) {
+		n2, err := w.str.writeUnframed(p[chunk:])
 		if err != nil {
 			rerr := maybeReplaceError(err)
 			w.writeBroken = true
 			w.writeErr = rerr
-			return n, rerr
+			return chunk + n2, rerr
 		}
+		return chunk + n2, nil
 	}
-	return n, nil
+	return chunk, nil
 }
 
 func (w *responseWriter) encodeHeader(pb *headerEncoderBuf, status int) error {

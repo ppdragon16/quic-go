@@ -201,7 +201,7 @@ func (c *connection) clearStream(id quic.StreamID) {
 func (c *connection) openRequestStream(
 	ctx context.Context,
 	requestWriter *requestWriter,
-	reqDone chan<- struct{},
+	onReqDone func(),
 	disableCompression bool,
 	maxHeaderBytes uint64,
 ) (*requestStream, error) {
@@ -233,7 +233,7 @@ func (c *connection) openRequestStream(
 		return nil
 	})
 	trace := httptrace.ContextClientTrace(ctx)
-	return newRequestStream(hstr, requestWriter, reqDone, c.decoder, disableCompression, maxHeaderBytes, rsp, trace), nil
+	return newRequestStream(hstr, requestWriter, onReqDone, c.decoder, disableCompression, maxHeaderBytes, rsp, trace), nil
 }
 
 func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http.Header, error) {
@@ -405,17 +405,15 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 			// If datagram support was enabled on our side as well as on the server side,
 			// we can expect it to have been negotiated both on the transport and on the HTTP/3 layer.
 			// Note: ConnectionState() will block until the handshake is complete (relevant when using 0-RTT).
-			if c.enableDatagrams && !c.Connection.ConnectionState().SupportsDatagrams {
+			if !c.Connection.ConnectionState().SupportsDatagrams {
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
 				return
 			}
-			go func() {
-				if err := c.receiveDatagrams(); err != nil {
-					if c.logger != nil {
-						c.logger.Debug("receiving datagrams failed", "error", err)
-					}
+			if err := c.receiveDatagrams(); err != nil {
+				if c.logger != nil {
+					c.logger.Debug("receiving datagrams failed", "error", err)
 				}
-			}()
+			}
 		}(str)
 	}
 }
@@ -426,37 +424,20 @@ type prefixDatagramSender interface {
 
 func (c *connection) newStreamDatagrammer(streamID protocol.StreamID) *datagrammer {
 	// Quarter-stream-ID varint prefix is immutable for the lifetime of the stream.
-	// Pre-encoding it once avoids a per-datagram stack-buffer heap escape on the
-	// SendDatagramWithPrefix interface call.
-	prefix := quicvarint.Append(nil, uint64(streamID/4))
+	// Pre-encoding it inline inside datagrammer avoids per-stream closure and
+	// prefix-slice allocations as well as per-datagram stack-buffer escapes.
+	d := &datagrammer{conn: c}
 	if s, ok := c.Connection.(prefixDatagramSender); ok {
-		return newDatagrammer(func(b []byte) error {
-			return s.SendDatagramWithPrefix(prefix, b)
-		}, c.ReleaseDatagram)
+		d.prefixSender = s
 	}
-	return newDatagrammer(func(b []byte) error {
-		return c.sendDatagramWithPrefix(prefix, b)
-	}, c.ReleaseDatagram)
+	prefix := quicvarint.Append(d.prefixBuf[:0], uint64(streamID/4))
+	d.prefixLen = uint8(len(prefix))
+	return d
 }
 
 func (c *connection) sendDatagramWithPrefix(prefix, b []byte) error {
 	buf := quicpool.GetBuffer(len(prefix) + len(b))
 	data := append(buf[:0], prefix...)
-	data = append(data, b...)
-	err := c.Connection.SendDatagram(data)
-	quicpool.PutBuffer(buf)
-	return err
-}
-
-func (c *connection) sendDatagram(streamID protocol.StreamID, b []byte) error {
-	if s, ok := c.Connection.(prefixDatagramSender); ok {
-		var prefixBuf [8]byte
-		prefix := quicvarint.Append(prefixBuf[:0], uint64(streamID/4))
-		return s.SendDatagramWithPrefix(prefix, b)
-	}
-	prefixLen := quicvarint.Len(uint64(streamID / 4))
-	buf := quicpool.GetBuffer(prefixLen + len(b))
-	data := quicvarint.Append(buf[:0], uint64(streamID/4))
 	data = append(data, b...)
 	err := c.Connection.SendDatagram(data)
 	quicpool.PutBuffer(buf)
@@ -500,7 +481,7 @@ func (c *connection) receiveDatagrams() error {
 		if quarterStreamID > maxQuarterStreamID {
 			c.Connection.ReleaseDatagram(b)
 			c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
-			derr := fmt.Errorf("invalid quarter stream id: %w", err)
+			derr := fmt.Errorf("invalid quarter stream id: %d", quarterStreamID)
 			c.failAllDatagramReceivers(derr)
 			return derr
 		}

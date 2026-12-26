@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -54,6 +55,8 @@ type stream struct {
 
 	parseTrailer  func(io.Reader, uint64) error
 	parsedTrailer bool
+	writeBroken   bool // set after a partial DATA frame write error to prevent corrupting HTTP/3 framing
+	writeErr      error
 }
 
 var _ Stream = &stream{}
@@ -142,31 +145,33 @@ func (s *stream) hasMoreData() bool {
 }
 
 func (s *stream) Write(b []byte) (int, error) {
-	s.buf = s.buf[:0]
-	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
-	hdrLen := len(s.buf)
-	maxFirst := protocol.MaxPacketBufferSize - hdrLen
-	if len(b) <= maxFirst {
-		s.buf = append(s.buf, b...)
-		n, err := s.Stream.Write(s.buf)
-		if n <= hdrLen {
-			return 0, err
-		}
-		return n - hdrLen, err
+	if s.writeBroken {
+		return 0, s.writeErr
 	}
+	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf[:0])
+	hdrLen := len(s.buf)
 	// Coalesce the DATA frame header with the first MTU-sized chunk to avoid
 	// sending a standalone tiny header write (extra StreamFrame, lock, wake).
-	s.buf = append(s.buf, b[:maxFirst]...)
+	first := min(len(b), protocol.MaxPacketBufferSize-hdrLen)
+	s.buf = append(s.buf, b[:first]...)
 	n, err := s.Stream.Write(s.buf)
-	written := 0
-	if n > hdrLen {
-		written = n - hdrLen
-	}
+	written := max(0, n-hdrLen)
 	if err != nil {
+		if n > 0 {
+			s.writeBroken = true
+			s.writeErr = err
+		}
 		return written, err
 	}
-	n2, err := s.Stream.Write(b[maxFirst:])
-	return written + n2, err
+	if first < len(b) {
+		n2, err := s.Stream.Write(b[first:])
+		if err != nil {
+			s.writeBroken = true
+			s.writeErr = err
+		}
+		return written + n2, err
+	}
+	return written, nil
 }
 
 func (s *stream) writeUnframed(b []byte) (int, error) {
@@ -187,8 +192,9 @@ type requestStream struct {
 	decoder            *qpack.Decoder
 	requestWriter      *requestWriter
 	maxHeaderBytes     uint64
-	reqDone            chan<- struct{}
 	onReqDone          func()
+	stopCancel         func() bool
+	useCount           *atomic.Int64
 	disableCompression bool
 	response           *http.Response
 	trace              *httptrace.ClientTrace
@@ -205,7 +211,7 @@ var _ RequestStream = &requestStream{}
 func newRequestStream(
 	str *stream,
 	requestWriter *requestWriter,
-	reqDone chan<- struct{},
+	onReqDone func(),
 	decoder *qpack.Decoder,
 	disableCompression bool,
 	maxHeaderBytes uint64,
@@ -215,7 +221,7 @@ func newRequestStream(
 	return &requestStream{
 		stream:             str,
 		requestWriter:      requestWriter,
-		reqDone:            reqDone,
+		onReqDone:          onReqDone,
 		decoder:            decoder,
 		disableCompression: disableCompression,
 		maxHeaderBytes:     maxHeaderBytes,
@@ -324,8 +330,9 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	} else if s.isHead || !bodyAllowedForStatus(res.StatusCode) {
 		bodyContentLength = 0
 	}
-	respBody := newResponseBody(s.stream, bodyContentLength, s.reqDone)
-	respBody.onReqDone = s.onReqDone
+	respBody := newResponseBody(s.stream, bodyContentLength, s.onReqDone)
+	respBody.stopCancel = s.stopCancel
+	respBody.useCount = s.useCount
 
 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200
@@ -333,7 +340,7 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {
 		res.ContentLength = 0
 	}
-	if s.requestedGzip && !s.isHead && bodyAllowedForStatus(res.StatusCode) && res.ContentLength != 0 && strings.EqualFold(res.Header.Get("Content-Encoding"), "gzip") {
+	if s.requestedGzip && !s.isHead && !isSuccessfulConnect && bodyAllowedForStatus(res.StatusCode) && res.ContentLength != 0 && strings.EqualFold(res.Header.Get("Content-Encoding"), "gzip") {
 		res.Header.Del("Content-Encoding")
 		res.Header.Del("Content-Length")
 		res.ContentLength = -1

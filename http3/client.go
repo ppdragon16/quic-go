@@ -10,13 +10,12 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/quicvarint"
-
-	"github.com/quic-go/qpack"
 )
 
 const (
@@ -64,7 +63,6 @@ type ClientConn struct {
 	logger *slog.Logger
 
 	requestWriter *requestWriter
-	decoder       *qpack.Decoder
 }
 
 var _ http.RoundTripper = &ClientConn{}
@@ -94,7 +92,6 @@ func newClientConn(
 	} else {
 		c.maxResponseHeaderBytes = uint64(maxResponseHeaderBytes)
 	}
-	c.decoder = qpack.NewDecoder()
 	c.requestWriter = newRequestWriter()
 	c.connection = *newConnection(
 		conn.Context(),
@@ -176,8 +173,8 @@ func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rsp, err
 }
 
-func (c *ClientConn) roundTripForTransport(req *http.Request, onBodyDone func()) (*http.Response, bool, error) {
-	rsp, bodyHandled, err := c.roundTrip(req, onBodyDone)
+func (c *ClientConn) roundTripForTransport(req *http.Request, useCount *atomic.Int64) (*http.Response, bool, error) {
+	rsp, bodyHandled, err := c.roundTrip(req, useCount)
 	if err != nil && req.Context().Err() != nil {
 		// if the context was canceled, return the context cancellation error
 		err = req.Context().Err()
@@ -185,7 +182,7 @@ func (c *ClientConn) roundTripForTransport(req *http.Request, onBodyDone func())
 	return rsp, bodyHandled, err
 }
 
-func (c *ClientConn) roundTrip(req *http.Request, onBodyDone func()) (*http.Response, bool, error) {
+func (c *ClientConn) roundTrip(req *http.Request, useCount *atomic.Int64) (*http.Response, bool, error) {
 	closeReqBody := func() {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -266,16 +263,8 @@ func (c *ClientConn) roundTrip(req *http.Request, onBodyDone func()) (*http.Resp
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		})
 	}
-	if stopCancel != nil || onBodyDone != nil {
-		str.onReqDone = func() {
-			if stopCancel != nil {
-				_ = stopCancel()
-			}
-			if onBodyDone != nil {
-				onBodyDone()
-			}
-		}
-	}
+	str.stopCancel = stopCancel
+	str.useCount = useCount
 
 	rsp, err := c.doRequest(req, str)
 	if err != nil { // if any error occurred
@@ -284,7 +273,7 @@ func (c *ClientConn) roundTrip(req *http.Request, onBodyDone func()) (*http.Resp
 		}
 		return nil, true, maybeReplaceError(err)
 	}
-	return rsp, true, maybeReplaceError(err)
+	return rsp, true, nil
 }
 
 // cancelingReader reads from the io.Reader.

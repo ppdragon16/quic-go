@@ -29,6 +29,7 @@ type cachedDateValue struct {
 var (
 	cachedDate        atomic.Pointer[cachedDateValue]
 	statusCodeStrings [500]string
+	statusLineStrings [500]string
 	commonLowerHeader = map[string]string{
 		"Accept":                      "accept",
 		"Accept-Charset":              "accept-charset",
@@ -41,6 +42,7 @@ var (
 		"Alt-Svc":                     "alt-svc",
 		"Authorization":               "authorization",
 		"Cache-Control":               "cache-control",
+		"Capsule-Protocol":            "capsule-protocol",
 		"Content-Disposition":         "content-disposition",
 		"Content-Encoding":            "content-encoding",
 		"Content-Language":            "content-language",
@@ -97,7 +99,10 @@ var (
 
 func init() {
 	for i := range statusCodeStrings {
-		statusCodeStrings[i] = strconv.Itoa(100 + i)
+		code := 100 + i
+		s := strconv.Itoa(code)
+		statusCodeStrings[i] = s
+		statusLineStrings[i] = s + " " + http.StatusText(code)
 	}
 	commonCanonicalHeader = make(map[string]string, len(commonLowerHeader))
 	for canon, lower := range commonLowerHeader {
@@ -465,7 +470,6 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 	protocol := "HTTP/3.0"
 
 	if isConnect {
-		u = &url.URL{}
 		if isExtendedConnected {
 			u, err = url.ParseRequestURI(hdr.Path)
 			if err != nil {
@@ -473,7 +477,7 @@ func requestFromHeadersIncremental(decode qpack.DecodeFunc, sizeLimit int) (*htt
 			}
 			protocol = hdr.Protocol
 		} else {
-			u.Path = hdr.Path
+			u = &url.URL{Path: hdr.Path}
 		}
 		u.Scheme = hdr.Scheme
 		u.Host = hdr.Authority
@@ -537,7 +541,11 @@ func updateResponseFromHeadersIncremental(rsp *http.Response, decode qpack.Decod
 	}
 	status := int(hdr.Status[0]-'0')*100 + int(hdr.Status[1]-'0')*10 + int(hdr.Status[2]-'0')
 	rsp.StatusCode = status
-	rsp.Status = hdr.Status + " " + http.StatusText(status)
+	if status >= 100 && status < 600 {
+		rsp.Status = statusLineStrings[status-100]
+	} else {
+		rsp.Status = hdr.Status + " " + http.StatusText(status)
+	}
 	return nil
 }
 
