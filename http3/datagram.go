@@ -48,7 +48,9 @@ func (d *datagrammer) SetReceiveError(err error) {
 	d.mx.Lock()
 	defer d.mx.Unlock()
 
-	d.receiveErr = err
+	if d.receiveErr == nil {
+		d.receiveErr = err
+	}
 	d.signalHasDataLocked()
 }
 

@@ -145,6 +145,15 @@ func newConnection(
 	}
 	if enableDatagrams {
 		c.streams = make(map[protocol.StreamID]*datagrammer)
+		if ctx != nil && ctx.Done() != nil {
+			context.AfterFunc(ctx, func() {
+				err := context.Cause(ctx)
+				if err == nil {
+					err = ctx.Err()
+				}
+				c.failAllDatagramReceivers(err)
+			})
+		}
 	}
 	if idleTimeout > 0 {
 		gen := c.idleTimerGen
@@ -392,11 +401,17 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 					errCode = ErrCodeSettingsError
 				}
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(errCode), "")
+				if c.enableDatagrams {
+					c.failAllDatagramReceivers(err)
+				}
 				return
 			}
 			sf, ok := f.(*settingsFrame)
 			if !ok {
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeMissingSettings), "")
+				if c.enableDatagrams {
+					c.failAllDatagramReceivers(errors.New("http3: missing SETTINGS frame"))
+				}
 				return
 			}
 			c.settings = &Settings{
@@ -405,7 +420,11 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 				Other:                 sf.Other,
 			}
 			close(c.receivedSettings)
-			if !c.enableDatagrams || !sf.Datagram {
+			if !c.enableDatagrams {
+				return
+			}
+			if !sf.Datagram {
+				c.failAllDatagramReceivers(errors.New("http3: peer did not enable datagrams"))
 				return
 			}
 			// If datagram support was enabled on our side as well as on the server side,
@@ -413,6 +432,7 @@ func (c *connection) handleUnidirectionalStreams(hijack func(StreamType, quic.Co
 			// Note: ConnectionState() will block until the handshake is complete (relevant when using 0-RTT).
 			if !c.Connection.ConnectionState().SupportsDatagrams {
 				c.Connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "missing QUIC Datagram support")
+				c.failAllDatagramReceivers(errors.New("http3: missing QUIC Datagram support"))
 				return
 			}
 			if err := c.receiveDatagrams(); err != nil {
@@ -451,8 +471,15 @@ func (c *connection) sendDatagramWithPrefix(prefix, b []byte) error {
 }
 
 func (c *connection) failAllDatagramReceivers(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
 	c.streamMx.Lock()
-	c.datagramRecvErr = err
+	if c.datagramRecvErr == nil {
+		c.datagramRecvErr = err
+	} else {
+		err = c.datagramRecvErr
+	}
 	var dgs []*datagrammer
 	for _, dg := range c.streams {
 		if dg != nil {

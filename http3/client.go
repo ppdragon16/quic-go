@@ -107,7 +107,9 @@ func newClientConn(
 			if c.logger != nil {
 				c.logger.Debug("Setting up connection failed", "error", err)
 			}
-			c.connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "")
+			if !errors.Is(err, quic.Err0RTTRejected) {
+				c.connection.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "")
+			}
 		}
 	}()
 	if streamHijacker != nil {

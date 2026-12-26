@@ -778,7 +778,7 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 		handler.ServeHTTP(r, reqPtr)
 	}()
 
-	if r.wasStreamHijacked() {
+	if r.wasStreamHijacked() && !panicked {
 		return
 	}
 
