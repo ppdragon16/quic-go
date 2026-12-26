@@ -125,5 +125,6 @@ func populateConfig(config *Config) *Config {
 		Tracer:                         config.Tracer,
 		CapabilityCallback:             config.CapabilityCallback,
 		InitialCongestionControl:       config.InitialCongestionControl,
+		NewCongestionControl:           config.NewCongestionControl,
 	}
 }

@@ -92,6 +92,9 @@ type sentPacketHandler struct {
 	ackedPacketsInfo []congestionExt.AckedPacketInfo
 	lostPacketsInfo  []congestionExt.LostPacketInfo
 
+	nextCCPacketNumber protocol.PacketNumber
+	maxDatagramSize    atomic.Int64
+
 	bytesInFlight protocol.ByteCount
 
 	cc       atomic.Pointer[ccHolder]
@@ -137,6 +140,9 @@ func newSentPacketHandler(
 	var cc congestion.SendAlgorithmWithDebugInfos
 	if initialCC != nil {
 		initialCC.SetRTTStatsProvider(rttStats)
+		if initialMaxDatagramSize > protocol.InitialPacketSize {
+			initialCC.SetMaxDatagramSize(congestionExt.ByteCount(initialMaxDatagramSize))
+		}
 		cc = &ccAdapter{initialCC}
 	} else {
 		cc = congestion.NewCubicSender(
@@ -159,6 +165,7 @@ func newSentPacketHandler(
 		tracer:                         tracer,
 		logger:                         logger,
 	}
+	h.maxDatagramSize.Store(int64(initialMaxDatagramSize))
 	h.setCongestionControl(cc)
 	if enableECN {
 		h.enableECN = true
@@ -315,8 +322,15 @@ func (h *sentPacketHandler) SentPacket(
 		}
 	}
 
-	cc := h.getCongestionControl()
-	cc.OnPacketSent(t, h.bytesInFlight, pn, size, isAckEliciting)
+	cch := h.cc.Load()
+	cc := cch.cc
+	ccPN := h.nextCCPacketNumber
+	h.nextCCPacketNumber++
+	if cch.ex != nil {
+		cc.OnPacketSent(t, h.bytesInFlight, ccPN, size, isAckEliciting)
+	} else {
+		cc.OnPacketSent(t, h.bytesInFlight, pn, size, isAckEliciting)
+	}
 
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 		h.ecnTracker.SentPacket(pn, ecn)
@@ -333,6 +347,7 @@ func (h *sentPacketHandler) SentPacket(
 	p := getPacket()
 	p.SendTime = t
 	p.PacketNumber = pn
+	p.ccPacketNumber = ccPN
 	p.EncryptionLevel = encLevel
 	p.Length = size
 	p.ecn = ecn
@@ -413,7 +428,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
 		congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
 		if congested {
-			cc.OnCongestionEvent(largestAcked, 0, priorInFlight)
+			ecnPN := largestAcked
+			if cex != nil {
+				ecnPN = ackedPackets[len(ackedPackets)-1].ccPacketNumber
+			}
+			cc.OnCongestionEvent(ecnPN, 0, priorInFlight)
 		}
 	}
 
@@ -433,7 +452,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 				cc.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
 			} else {
 				h.ackedPacketsInfo = append(h.ackedPacketsInfo, congestionExt.AckedPacketInfo{
-					PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
+					PacketNumber: congestionExt.PacketNumber(p.ccPacketNumber),
 					BytesAcked:   congestionExt.ByteCount(p.Length),
 				})
 			}
@@ -812,7 +831,7 @@ func (h *sentPacketHandler) detectLostPackets(now time.Time, encLevel protocol.E
 						cc.OnCongestionEvent(pPN, p.Length, priorInFlight)
 					} else {
 						h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
-							PacketNumber: congestionExt.PacketNumber(pPN),
+							PacketNumber: congestionExt.PacketNumber(p.ccPacketNumber),
 							BytesLost:    congestionExt.ByteCount(p.Length),
 						})
 					}
@@ -1001,6 +1020,7 @@ func (h *sentPacketHandler) TimeUntilSend() time.Time {
 }
 
 func (h *sentPacketHandler) SetMaxDatagramSize(s protocol.ByteCount) {
+	h.maxDatagramSize.Store(int64(s))
 	h.getCongestionControl().SetMaxDatagramSize(s)
 }
 
@@ -1013,7 +1033,7 @@ func (h *sentPacketHandler) isAmplificationLimited() bool {
 
 func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) bool {
 	pnSpace := h.getPacketNumberSpace(encLevel)
-	p := pnSpace.history.FirstOutstanding()
+	p := pnSpace.history.FirstRetransmittableOutstanding()
 	if p == nil {
 		return false
 	}
@@ -1120,5 +1140,8 @@ func (h *sentPacketHandler) getCongestionControl() congestion.SendAlgorithmWithD
 
 func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionControl) {
 	cc.SetRTTStatsProvider(h.rttStats)
+	if s := protocol.ByteCount(h.maxDatagramSize.Load()); s > protocol.InitialPacketSize {
+		cc.SetMaxDatagramSize(congestionExt.ByteCount(s))
+	}
 	h.setCongestionControl(&ccAdapter{cc})
 }

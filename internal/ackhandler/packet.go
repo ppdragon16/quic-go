@@ -11,6 +11,7 @@ import (
 type packet struct {
 	SendTime        time.Time
 	PacketNumber    protocol.PacketNumber
+	ccPacketNumber  protocol.PacketNumber // monotonic packet number across all spaces for external congestion controllers
 	StreamFrames    []StreamFrame
 	Frames          []Frame
 	LargestAcked    protocol.PacketNumber // InvalidPacketNumber if the packet doesn't contain an ACK

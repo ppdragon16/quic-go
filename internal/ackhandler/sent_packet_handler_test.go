@@ -1142,7 +1142,9 @@ func TestSentPacketHandlerDatagramOnlyAckEliciting(t *testing.T) {
 	require.Len(t, cc.events[0].lost, 1)
 	require.EqualValues(t, pns[0], cc.events[0].lost[0].PacketNumber)
 
-	// QueueProbePacket on a DATAGRAM-only packet must also succeed without panicking.
-	require.True(t, sph.QueueProbePacket(protocol.Encryption1RTT))
-	require.Equal(t, protocol.ByteCount(1200), sph.getBytesInFlight())
+	// QueueProbePacket must skip DATAGRAM-only packets (which carry no
+	// retransmittable frames) so PTO sends a PING without discarding tracked
+	// in-flight datagrams or skewing bytesInFlight.
+	require.False(t, sph.QueueProbePacket(protocol.Encryption1RTT))
+	require.Equal(t, protocol.ByteCount(2*1200), sph.getBytesInFlight())
 }

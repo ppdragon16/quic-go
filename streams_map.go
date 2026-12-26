@@ -250,7 +250,7 @@ func (m *streamsMap) initMaps() {
 			return newSendStream(m.ctx, id, sender, m.newFlowController(id))
 		},
 		m.queueControlFrame,
-		m.capabilityCallback,
+		nil,
 	)
 	m.incomingUniStreams = newIncomingStreamsMap(
 		protocol.StreamTypeUni,

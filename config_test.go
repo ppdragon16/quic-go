@@ -100,7 +100,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		}
 
 		switch fn := typ.Field(i).Name; fn {
-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback":
+		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback", "NewCongestionControl":
 			// Can't compare functions.
 		case "InitialCongestionControl":
 			f.Set(reflect.ValueOf(&stubCongestionControl{id: 1}))

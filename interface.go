@@ -366,6 +366,10 @@ type Config struct {
 	// via SetCongestionControl. The connection calls SetRTTStatsProvider before
 	// any congestion control methods are invoked.
 	InitialCongestionControl congestion.CongestionControl
+	// NewCongestionControl, if set, constructs a fresh congestion controller for
+	// each dialed connection (including Version Negotiation recreations),
+	// overriding InitialCongestionControl.
+	NewCongestionControl func() congestion.CongestionControl
 }
 
 // ClientHelloInfo contains information about an incoming connection attempt.

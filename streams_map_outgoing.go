@@ -40,9 +40,6 @@ func newOutgoingStreamsMap[T outgoingStream](
 	queueControlFrame func(wire.Frame),
 	capabilityCallback func(n int64),
 ) *outgoingStreamsMap[T] {
-	if capabilityCallback == nil {
-		capabilityCallback = func(n int64) {}
-	}
 	return &outgoingStreamsMap[T]{
 		streamType:           streamType,
 		streams:              make(map[protocol.StreamNum]T),
@@ -53,6 +50,17 @@ func newOutgoingStreamsMap[T outgoingStream](
 		queueStreamIDBlocked: func(f *wire.StreamsBlockedFrame) { queueControlFrame(f) },
 		capabilityCallback:   capabilityCallback,
 	}
+}
+
+func (m *outgoingStreamsMap[T]) notifyCapability() {
+	if m.capabilityCallback == nil {
+		return
+	}
+	var avail int64
+	if m.maxStream != protocol.InvalidStreamNum && m.maxStream >= m.nextStream {
+		avail = int64(m.maxStream-m.nextStream) + 1
+	}
+	m.capabilityCallback(avail)
 }
 
 func (m *outgoingStreamsMap[T]) OpenStream() (T, error) {
@@ -148,7 +156,7 @@ func (m *outgoingStreamsMap[T]) openStream() T {
 	s := m.newStream(m.nextStream)
 	m.streams[m.nextStream] = s
 	m.nextStream++
-	m.capabilityCallback(int64(m.maxStream - m.nextStream))
+	m.notifyCapability()
 	return s
 }
 
@@ -206,7 +214,7 @@ func (m *outgoingStreamsMap[T]) SetMaxStream(num protocol.StreamNum) {
 		return
 	}
 	m.maxStream = num
-	m.capabilityCallback(int64(m.maxStream - m.nextStream))
+	m.notifyCapability()
 	m.blockedSent = false
 	if m.maxStream < m.nextStream-1+protocol.StreamNum(len(m.openQueue)) {
 		m.maybeSendBlockedFrame()

@@ -132,6 +132,22 @@ func (h *sentPacketHistory) FirstOutstanding() *packet {
 	return nil
 }
 
+// FirstRetransmittableOutstanding returns the first outstanding packet that
+// carries retransmittable frames, skipping pure DATAGRAM packets (RFC 9221)
+// so PTO probes do not discard tracked in-flight datagrams.
+func (h *sentPacketHistory) FirstRetransmittableOutstanding() *packet {
+	if !h.HasOutstandingPackets() {
+		return nil
+	}
+	mask := len(h.ring) - 1
+	for i := 0; i < h.length; i++ {
+		if p := h.ring[(h.head+i)&mask]; p != nil && p.outstanding() && !p.noRetransmittableFrames {
+			return p
+		}
+	}
+	return nil
+}
+
 func (h *sentPacketHistory) Len() int {
 	return h.length
 }

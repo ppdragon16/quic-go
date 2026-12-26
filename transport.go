@@ -300,6 +300,12 @@ func (t *Transport) doDial(
 	logger := utils.DefaultLogger.WithPrefix("client")
 	logger.Infof("Starting new connection to %s (%s -> %s), source connection ID %s, destination connection ID %s, version %s", tlsConf.ServerName, sendConn.LocalAddr(), sendConn.RemoteAddr(), srcConnID, destConnID, version)
 
+	connConfig := config
+	if config.NewCongestionControl != nil {
+		connConfig = config.Clone()
+		connConfig.InitialCongestionControl = config.NewCongestionControl()
+	}
+
 	var conn quicConn
 	const maxCIDRetries = 8
 	for attempt := 0; ; attempt++ {
@@ -311,7 +317,7 @@ func (t *Transport) doDial(
 			srcConnID,
 			t.connIDGenerator,
 			t.statelessResetter,
-			config,
+			connConfig,
 			tlsConf,
 			initialPacketNumber,
 			use0RTT,
@@ -396,10 +402,19 @@ func (t *Transport) doDial(
 		if h, ok := t.handlerMap.Get(srcConnID); ok && h == conn {
 			t.handlerMap.Remove(srcConnID)
 		}
+		nextConfig := config
+		if config.NewCongestionControl == nil && config.InitialCongestionControl != nil {
+			if resetter, ok := config.InitialCongestionControl.(interface{ Reset() }); ok {
+				resetter.Reset()
+			} else {
+				nextConfig = config.Clone()
+				nextConfig.InitialCongestionControl = nil
+			}
+		}
 		return t.doDial(ctx,
 			sendConn,
 			tlsConf,
-			config,
+			nextConfig,
 			params.nextPacketNumber,
 			true,
 			use0RTT,
