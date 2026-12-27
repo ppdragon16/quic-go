@@ -13,6 +13,7 @@ import (
 	"github.com/daeuniverse/quic-go/internal/qerr"
 	"github.com/daeuniverse/quic-go/internal/utils"
 	"github.com/daeuniverse/quic-go/internal/wire"
+	quicpool "github.com/daeuniverse/quic-go/pool"
 )
 
 type receiveStreamI interface {
@@ -34,7 +35,7 @@ type receiveStream struct {
 	finalOffset protocol.ByteCount
 
 	currentFrame       []byte
-	currentFrameFrame  *wire.StreamFrame // nil for crypto streams; non-nil → PutBack when done
+	currentFrameBuf    []byte // nil for crypto streams; non-nil → return to quicpool when done
 	readPosInFrame     int
 	currentFrameIsLast bool // is the currentFrame the last frame on this stream
 
@@ -302,10 +303,10 @@ done:
 func (s *receiveStream) dequeueNextFrame() {
 	var offset protocol.ByteCount
 	// We're done with the last frame. Release the buffer.
-	if s.currentFrameFrame != nil {
-		s.currentFrameFrame.PutBack()
+	if s.currentFrameBuf != nil {
+		quicpool.PutBuffer(s.currentFrameBuf)
 	}
-	offset, s.currentFrame, s.currentFrameFrame = s.frameQueue.Pop()
+	offset, s.currentFrame, s.currentFrameBuf = s.frameQueue.Pop()
 	s.currentFrameIsLast = offset+protocol.ByteCount(len(s.currentFrame)) >= s.finalOffset
 	s.readPosInFrame = 0
 }
@@ -375,23 +376,24 @@ func (s *receiveStream) handleStreamFrame(frame *wire.StreamFrame, now time.Time
 
 func (s *receiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now time.Time) error {
 	if s.closeForShutdownErr != nil {
-		frame.PutBack()
 		return nil
 	}
 	maxOffset := frame.Offset + frame.DataLen()
 	if err := s.flowController.UpdateHighestReceived(maxOffset, frame.Fin, now); err != nil {
-		frame.PutBack()
 		return err
 	}
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
 	if s.cancelledLocally || s.cancelledRemotely || s.errorRead {
-		frame.PutBack()
 		return nil
 	}
-	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame); err != nil {
-		return err
+	if len(frame.Data) > 0 && maxOffset > s.frameQueue.readPos {
+		buf := quicpool.GetBuffer(len(frame.Data))
+		copy(buf, frame.Data)
+		if err := s.frameQueue.Push(buf, frame.Offset, buf); err != nil {
+			return err
+		}
 	}
 	s.signalRead()
 	return nil
@@ -479,9 +481,9 @@ func (s *receiveStream) releaseBufferedFrames() {
 	// Drop the slice reference before returning the backing buffer to the
 	// pool, so no stale header can alias a buffer that has been put back.
 	s.currentFrame = nil
-	if s.currentFrameFrame != nil {
-		s.currentFrameFrame.PutBack()
-		s.currentFrameFrame = nil
+	if s.currentFrameBuf != nil {
+		quicpool.PutBuffer(s.currentFrameBuf)
+		s.currentFrameBuf = nil
 	}
 	s.frameQueue.Release()
 }

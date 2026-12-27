@@ -53,3 +53,16 @@ func putPacket(p *packet) {
 	p.StreamFrames = nil
 	packetPool.Put(p)
 }
+
+func putPackets(ps []*packet) {
+	if len(ps) == 0 {
+		return
+	}
+	for _, p := range ps {
+		PutFrames(p.Frames)
+		PutStreamFrames(p.StreamFrames)
+		p.Frames = nil
+		p.StreamFrames = nil
+	}
+	packetPool.PutBatch(ps)
+}

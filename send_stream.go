@@ -410,7 +410,30 @@ func (s *sendStream) popNewStreamFrame(maxBytes, sendWindow protocol.ByteCount, 
 			// Prefix slice: cap preserved for PutBuffer size-class matching.
 			nextFrame.Data = nextFrame.Data[:maxDataLen]
 		} else {
-			s.signalWrite()
+			if dataLen < maxDataLen && len(s.dataForWriting) > 0 {
+				extra := min(maxDataLen-dataLen, protocol.ByteCount(len(s.dataForWriting)))
+				newLen := int(dataLen + extra)
+				if cap(nextFrame.Data) >= newLen {
+					nextFrame.Data = nextFrame.Data[:newLen]
+					copy(nextFrame.Data[int(dataLen):], s.dataForWriting[:int(extra)])
+				} else {
+					buf := quicpool.GetBuffer(newLen)
+					copy(buf, nextFrame.Data)
+					copy(buf[int(dataLen):], s.dataForWriting[:int(extra)])
+					if nextFrame.Data != nil {
+						quicpool.PutBuffer(nextFrame.Data)
+					}
+					nextFrame.Data = buf
+				}
+				if extra == protocol.ByteCount(len(s.dataForWriting)) {
+					s.dataForWriting = nil
+				} else {
+					s.dataForWriting = s.dataForWriting[extra:]
+				}
+			}
+			if s.dataForWriting == nil || s.canBufferStreamFrame() {
+				s.signalWrite()
+			}
 		}
 		return nextFrame, s.nextFrame != nil || s.dataForWriting != nil
 	}

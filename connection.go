@@ -1472,6 +1472,7 @@ func (s *connection) handleFrames(
 	}
 	handshakeWasComplete := s.handshakeComplete
 	var handleErr error
+	debug := s.logger.Debug()
 	for len(data) > 0 {
 		l, frame, err := s.frameParser.ParseNext(data, encLevel, s.version)
 		if err != nil {
@@ -1481,7 +1482,7 @@ func (s *connection) handleFrames(
 		if frame == nil {
 			break
 		}
-		if ackhandler.IsFrameAckEliciting(frame) {
+		if !isAckEliciting && ackhandler.IsFrameAckEliciting(frame) {
 			isAckEliciting = true
 		}
 		if log != nil {
@@ -1490,10 +1491,10 @@ func (s *connection) handleFrames(
 		// An error occurred handling a previous frame.
 		// Don't handle the current frame.
 		if handleErr != nil {
-			if f, ok := frame.(*wire.StreamFrame); ok {
-				f.PutBack()
-			}
 			continue
+		}
+		if debug {
+			wire.LogFrame(s.logger, frame, false)
 		}
 		if err := s.handleFrame(frame, encLevel, destConnID, rcvTime); err != nil {
 			if log == nil {
@@ -1531,9 +1532,6 @@ func (s *connection) handleFrame(
 	rcvTime time.Time,
 ) error {
 	var err error
-	if s.logger.Debug() {
-		wire.LogFrame(s.logger, f, false)
-	}
 	switch frame := f.(type) {
 	case *wire.CryptoFrame:
 		err = s.handleCryptoFrame(frame, encLevel, rcvTime)
@@ -1685,11 +1683,9 @@ func (s *connection) handleHandshakeEvents(now time.Time) error {
 func (s *connection) handleStreamFrame(frame *wire.StreamFrame, rcvTime time.Time) error {
 	str, err := s.streamsMap.GetOrOpenReceiveStream(frame.StreamID)
 	if err != nil {
-		frame.PutBack()
 		return err
 	}
 	if str == nil { // stream was already closed and garbage collected
-		frame.PutBack()
 		return nil
 	}
 	return str.handleStreamFrame(frame, rcvTime)
@@ -2751,12 +2747,10 @@ func (s *connection) SendDatagramWithPrefix(prefix, p []byte) error {
 			MaxDataLen: errMax,
 		}
 	}
-	f := wire.GetDatagramFrame()
-	f.DataLenPresent = true
-	f.Data = quicpool.GetBuffer(totalLen)
-	n := copy(f.Data, prefix)
-	copy(f.Data[n:], p)
-	return s.datagramQueue.Add(f)
+	buf := quicpool.GetBuffer(totalLen)
+	n := copy(buf, prefix)
+	copy(buf[n:], p)
+	return s.datagramQueue.Add(buf)
 }
 
 func (s *connection) ReceiveDatagram(ctx context.Context) ([]byte, error) {

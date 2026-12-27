@@ -11,7 +11,6 @@ import (
 	"github.com/daeuniverse/quic-go/internal/ackhandler"
 	mockackhandler "github.com/daeuniverse/quic-go/internal/mocks/ackhandler"
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	"github.com/daeuniverse/quic-go/internal/wire"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -146,10 +145,7 @@ func TestGSOSmallThenLargeDatagramNotDropped(t *testing.T) {
 		sph.EXPECT().ECNMode(gomock.Any()).Return(protocol.ECNNon).AnyTimes()
 
 		for _, payload := range payloads {
-			f := wire.GetDatagramFrame()
-			f.DataLenPresent = true
-			f.Data = append(f.Data[:0], payload...)
-			require.NoError(t, tp.datagramQueue.Add(f))
+			require.NoError(t, tp.datagramQueue.Add(append([]byte(nil), payload...)))
 		}
 		require.Greater(t, tp.datagramQueue.PeekNextLen(protocol.Version1), protocol.ByteCount(0))
 

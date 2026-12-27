@@ -27,7 +27,10 @@ type StreamFrame struct {
 	putBack bool
 }
 
-func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, int, error) {
+// parseStreamFrame parses a STREAM frame into the caller-provided struct f.
+// f.Data aliases the input slice b (zero copy); callers must consume or copy it
+// before the underlying packet buffer is recycled or the parser is reused.
+func parseStreamFrame(f *StreamFrame, b []byte, typ uint64, _ protocol.Version) (int, error) {
 	startLen := len(b)
 	hasOffset := typ&0b100 > 0
 	fin := typ&0b1 > 0
@@ -35,14 +38,14 @@ func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, i
 
 	streamID, l, err := quicvarint.Parse(b)
 	if err != nil {
-		return nil, 0, replaceUnexpectedEOF(err)
+		return 0, replaceUnexpectedEOF(err)
 	}
 	b = b[l:]
 	var offset uint64
 	if hasOffset {
 		offset, l, err = quicvarint.Parse(b)
 		if err != nil {
-			return nil, 0, replaceUnexpectedEOF(err)
+			return 0, replaceUnexpectedEOF(err)
 		}
 		b = b[l:]
 	}
@@ -53,11 +56,11 @@ func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, i
 		var l int
 		dataLen, l, err = quicvarint.Parse(b)
 		if err != nil {
-			return nil, 0, replaceUnexpectedEOF(err)
+			return 0, replaceUnexpectedEOF(err)
 		}
 		b = b[l:]
 		if dataLen > uint64(len(b)) {
-			return nil, 0, io.EOF
+			return 0, io.EOF
 		}
 	} else {
 		// The rest of the packet is data
@@ -65,20 +68,20 @@ func parseStreamFrame(b []byte, typ uint64, _ protocol.Version) (*StreamFrame, i
 	}
 
 	if offset+dataLen > uint64(protocol.MaxByteCount) {
-		return nil, 0, errors.New("stream data overflows maximum offset")
+		return 0, errors.New("stream data overflows maximum offset")
 	}
 
-	frame := GetStreamFrame()
-	frame.StreamID = protocol.StreamID(streamID)
-	frame.Offset = protocol.ByteCount(offset)
-	frame.Fin = fin
-	frame.DataLenPresent = hasDataLen
-
+	f.StreamID = protocol.StreamID(streamID)
+	f.Offset = protocol.ByteCount(offset)
+	f.Fin = fin
+	f.DataLenPresent = hasDataLen
 	if dataLen > 0 {
-		frame.Data = quicpool.GetBuffer(int(dataLen))
-		copy(frame.Data, b)
+		f.Data = b[:dataLen]
+	} else {
+		f.Data = nil
 	}
-	return frame, startLen - len(b) + int(dataLen), nil
+	f.putBack = false
+	return startLen - len(b) + int(dataLen), nil
 }
 
 func (f *StreamFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {

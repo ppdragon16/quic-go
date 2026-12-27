@@ -12,6 +12,7 @@ import (
 	"github.com/daeuniverse/quic-go/internal/utils/ringbuffer"
 	"github.com/daeuniverse/quic-go/internal/wire"
 	quicpool "github.com/daeuniverse/quic-go/pool"
+	"github.com/daeuniverse/quic-go/quicvarint"
 )
 
 const (
@@ -55,7 +56,7 @@ var ErrDatagramQueueFullTimeout = errors.New("datagram send queue full: timed ou
 
 type datagramQueue struct {
 	sendMx       sync.Mutex
-	sendQueue    ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sendQueue    ringbuffer.RingBuffer[[]byte]
 	sendLen      atomic.Int32  // fast-path mirror of sendQueue.Len() for lock-free Peek()
 	sendWaiters  atomic.Int32  // number of Add goroutines blocked on sent
 	sent         chan struct{} // used to notify Add that a datagram was dequeued
@@ -89,14 +90,27 @@ func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 	return q
 }
 
-// Add queues a new DATAGRAM frame for sending.
+// datagramWireLen returns the wire length of a length-prefixed DATAGRAM frame
+// (type 0x31) carrying a payload of dataLen bytes.
+func datagramWireLen(dataLen int) protocol.ByteCount {
+	return 1 + protocol.ByteCount(quicvarint.Len(uint64(dataLen))) + protocol.ByteCount(dataLen)
+}
+
+func putDatagramBuf(data []byte) {
+	if data != nil {
+		quicpool.PutBuffer(data)
+	}
+}
+
+// Add queues a new DATAGRAM payload (always sent with frame type 0x31 and
+// length prefix) for sending.
 // The send queue starts at initDatagramSendQueueLen entries and grows once
 // to maxDatagramSendQueueLen on first overflow. Once the maximum is reached,
 // Add blocks until space is available or datagramSendQueueFullTimeout elapses,
 // whichever comes first. The timeout is a wall-clock deadline from the first
 // blocked wait: a trickle of Pop/sent notifications must not reset it, or a
 // chronically full queue would park the sender indefinitely.
-func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
+func (h *datagramQueue) Add(data []byte) error {
 	h.sendMx.Lock()
 
 	// Absolute deadline from the first blocked wait; the timer is created
@@ -116,7 +130,7 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		select {
 		case <-h.closed:
 			h.sendMx.Unlock()
-			wire.PutDatagramFrame(f)
+			putDatagramBuf(data)
 			return h.closeErr
 		default:
 		}
@@ -129,14 +143,14 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 				default:
 				}
 			}
-			wire.PutDatagramFrame(f)
+			putDatagramBuf(data)
 			return Err0RTTRejected
 		}
 		if h.sendQueue.Cap() == 0 {
 			h.sendQueue.Init(initDatagramSendQueueLen)
 		}
 		if h.sendQueue.Len() < h.sendQueue.Cap() {
-			h.sendQueue.PushBack(f)
+			h.sendQueue.PushBack(data)
 			h.sendLen.Store(int32(h.sendQueue.Len()))
 			relay := h.sendQueue.Len() < h.sendQueue.Cap() && h.sendWaiters.Load() > 0
 			h.sendMx.Unlock()
@@ -169,9 +183,9 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		select {
 		case <-h.closed:
 			h.sendWaiters.Add(-1)
-			// Connection closed while blocked on a full queue; the frame was
+			// Connection closed while blocked on a full queue; the payload was
 			// never packed, so nothing references it: return it to the pool.
-			wire.PutDatagramFrame(f)
+			putDatagramBuf(data)
 			return h.closeErr
 		case <-h.sent:
 			h.sendWaiters.Add(-1)
@@ -180,8 +194,8 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 			// Queue stayed full with nothing dequeued for the whole timeout:
 			// the transport is stalled, not merely backpressured. Drop this
 			// datagram and surface a bounded error instead of parking forever.
-			// The frame was never packed: return it to the pool.
-			wire.PutDatagramFrame(f)
+			// The payload was never packed: return it to the pool.
+			putDatagramBuf(data)
 			return ErrDatagramQueueFullTimeout
 		}
 		h.sendMx.Lock()
@@ -195,7 +209,7 @@ func (h *datagramQueue) HasData() bool {
 
 // PeekNextLen returns the wire length of the next queued DATAGRAM frame,
 // or 0 if no frame is queued.
-func (h *datagramQueue) PeekNextLen(v protocol.Version) protocol.ByteCount {
+func (h *datagramQueue) PeekNextLen(_ protocol.Version) protocol.ByteCount {
 	if h.sendLen.Load() == 0 {
 		return 0
 	}
@@ -204,12 +218,12 @@ func (h *datagramQueue) PeekNextLen(v protocol.Version) protocol.ByteCount {
 	if h.sendQueue.Empty() {
 		return 0
 	}
-	return h.sendQueue.PeekFront().Length(v)
+	return datagramWireLen(len(h.sendQueue.PeekFront()))
 }
 
-// Peek gets the next DATAGRAM frame for sending.
+// Peek gets the next DATAGRAM payload for sending.
 // If actually sent out, Pop needs to be called before the next call to Peek.
-func (h *datagramQueue) Peek() *wire.DatagramFrame {
+func (h *datagramQueue) Peek() []byte {
 	if h.sendLen.Load() == 0 {
 		return nil
 	}
@@ -233,6 +247,51 @@ func (h *datagramQueue) Pop() {
 		default:
 		}
 	}
+}
+
+// PopForPacking checks and pops the front datagram under a single mutex
+// acquisition. If its wire length fits within maxLen, it is returned with ok=true
+// and the caller owns returning the buffer via quicpool.PutBuffer. Otherwise,
+// if dropIfTooLarge is true, it is popped and released to the pool.
+func (h *datagramQueue) PopForPacking(maxLen protocol.ByteCount, dropIfTooLarge bool) ([]byte, bool) {
+	if h.sendLen.Load() == 0 {
+		return nil, false
+	}
+	h.sendMx.Lock()
+	if h.sendQueue.Empty() {
+		h.sendMx.Unlock()
+		return nil, false
+	}
+	d := h.sendQueue.PeekFront()
+	if datagramWireLen(len(d)) <= maxLen {
+		_ = h.sendQueue.PopFront()
+		h.sendLen.Store(int32(h.sendQueue.Len()))
+		notify := h.sendWaiters.Load() > 0
+		h.sendMx.Unlock()
+		if notify {
+			select {
+			case h.sent <- struct{}{}:
+			default:
+			}
+		}
+		return d, true
+	}
+	if !dropIfTooLarge {
+		h.sendMx.Unlock()
+		return nil, false
+	}
+	_ = h.sendQueue.PopFront()
+	h.sendLen.Store(int32(h.sendQueue.Len()))
+	notify := h.sendWaiters.Load() > 0
+	h.sendMx.Unlock()
+	if notify {
+		select {
+		case h.sent <- struct{}{}:
+		default:
+		}
+	}
+	putDatagramBuf(d)
+	return nil, false
 }
 
 // HandleDatagramFrame handles a received DATAGRAM frame.
@@ -344,7 +403,7 @@ func (h *datagramQueue) Handle0RTTRejection() {
 	h.sendMx.Lock()
 	h.rejected0RTT = true
 	for !h.sendQueue.Empty() {
-		wire.PutDatagramFrame(h.sendQueue.PopFront())
+		putDatagramBuf(h.sendQueue.PopFront())
 	}
 	h.sendLen.Store(0)
 	relay := h.sendWaiters.Load() > 0
@@ -375,7 +434,7 @@ func (h *datagramQueue) CloseWithError(e error) {
 	// Queued send frames were never packed, so nothing references them:
 	// return them to the pool.
 	for !h.sendQueue.Empty() {
-		wire.PutDatagramFrame(h.sendQueue.PopFront())
+		putDatagramBuf(h.sendQueue.PopFront())
 	}
 	h.sendLen.Store(0)
 	h.sendMx.Unlock()

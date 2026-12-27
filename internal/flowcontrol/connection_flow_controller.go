@@ -41,12 +41,16 @@ func NewConnectionFlowController(
 
 // IncrementHighestReceived adds an increment to the highestReceived value
 func (c *connectionFlowController) IncrementHighestReceived(increment protocol.ByteCount, now time.Time) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	// If this is the first frame received on this connection, start flow-control auto-tuning.
+	// If this is the first frame received on this connection, take the mutex to
+	// call startNewAutoTuningEpoch(now), which reads c.bytesRead (updated by
+	// AddBytesRead on the reader goroutine). Afterwards, highestReceived is only
+	// accessed on the connection run loop (and Reset, which runs before any data
+	// is received), and receiveWindow is only written by GetWindowUpdate on the
+	// same connection run loop, so the steady-state path is lock-free.
 	if c.highestReceived == 0 {
+		c.mutex.Lock()
 		c.startNewAutoTuningEpoch(now)
+		c.mutex.Unlock()
 	}
 	c.highestReceived += increment
 

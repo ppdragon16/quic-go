@@ -53,9 +53,7 @@ func TestFitAckFrameTrimsOldestRangesAndRequeuePreservesAck(t *testing.T) {
 
 func TestDatagramQueueHandle0RTTRejectionDrainsAndGatesUntilReset(t *testing.T) {
 	q := newDatagramQueue(func() {}, utils.DefaultLogger)
-	f := wire.GetDatagramFrame()
-	f.Data = []byte("0rtt-payload")
-	require.NoError(t, q.Add(f))
+	require.NoError(t, q.Add([]byte("0rtt-payload")))
 	require.True(t, q.HasData())
 
 	q.Handle0RTTRejection()
@@ -63,19 +61,15 @@ func TestDatagramQueueHandle0RTTRejectionDrainsAndGatesUntilReset(t *testing.T) 
 	require.Nil(t, q.Peek())
 
 	// Further sends before NextConnection -> UseResetMaps fail with Err0RTTRejected.
-	f2 := wire.GetDatagramFrame()
-	f2.Data = []byte("blocked")
-	require.ErrorIs(t, q.Add(f2), Err0RTTRejected)
+	require.ErrorIs(t, q.Add([]byte("blocked")), Err0RTTRejected)
 
 	// After UseResetMaps, 1-RTT datagrams succeed again.
 	q.UseResetMaps()
-	f3 := wire.GetDatagramFrame()
-	f3.Data = []byte("1rtt-payload")
-	require.NoError(t, q.Add(f3))
+	require.NoError(t, q.Add([]byte("1rtt-payload")))
 	require.True(t, q.HasData())
 	popped := q.Peek()
 	require.NotNil(t, popped)
-	require.Equal(t, []byte("1rtt-payload"), popped.Data)
+	require.Equal(t, []byte("1rtt-payload"), popped)
 	q.Pop()
 }
 

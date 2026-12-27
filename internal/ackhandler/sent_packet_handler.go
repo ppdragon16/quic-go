@@ -88,9 +88,10 @@ type sentPacketHandler struct {
 	// Only applies to the application-data packet number space.
 	lowestNotConfirmedAcked protocol.PacketNumber
 
-	ackedPackets     []*packet // to avoid allocations in detectAndRemoveAckedPackets
-	ackedPacketsInfo []congestionExt.AckedPacketInfo
-	lostPacketsInfo  []congestionExt.LostPacketInfo
+	ackedPackets      []*packet           // to avoid allocations in detectAndRemoveAckedPackets
+	ackedStreamFrames []*wire.StreamFrame // to batch-return pooled stream frames on ACK
+	ackedPacketsInfo  []congestionExt.AckedPacketInfo
+	lostPacketsInfo   []congestionExt.LostPacketInfo
 
 	nextCCPacketNumber protocol.PacketNumber
 	maxDatagramSize    atomic.Int64
@@ -305,7 +306,7 @@ func (h *sentPacketHandler) SentPacket(
 	h.bytesSent += size
 
 	pnSpace := h.getPacketNumberSpace(encLevel)
-	if h.logger.Debug() && pnSpace.history.HasOutstandingPackets() {
+	if pnSpace.history.HasOutstandingPackets() && h.logger.Debug() {
 		for p := max(0, pnSpace.largestSent+1); p < pn; p++ {
 			h.logger.Debugf("Skipping packet number %d", p)
 		}
@@ -461,8 +462,8 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 			acked1RTTPacket = true
 		}
 		h.removeFromBytesInFlight(p)
-		putPacket(p)
 	}
+	putPackets(ackedPackets)
 
 	if cex != nil && (len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
 		// A controller rebuilds its in-flight count as priorInFlight minus the
@@ -556,7 +557,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 		h.ackedPackets = h.ackedPackets[:0]
 		return nil, err
 	}
-	if h.logger.Debug() && len(h.ackedPackets) > 0 {
+	if len(h.ackedPackets) > 0 && h.logger.Debug() {
 		pns := make([]protocol.PacketNumber, len(h.ackedPackets))
 		for i, p := range h.ackedPackets {
 			pns[i] = p.PacketNumber
@@ -569,11 +570,19 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 		batchCount   int
 		needCleanup  bool
 	)
+	h.ackedStreamFrames = h.ackedStreamFrames[:0]
 	flushStreamAckBatch := func() {
 		if batchCount > 0 {
 			batchHandler.OnAckedBatch(batchCount)
 			batchHandler = nil
 			batchCount = 0
+		}
+	}
+	flushStreamFrames := func() {
+		if len(h.ackedStreamFrames) > 0 {
+			wire.PutStreamFrames(h.ackedStreamFrames)
+			clear(h.ackedStreamFrames)
+			h.ackedStreamFrames = h.ackedStreamFrames[:0]
 		}
 	}
 	for _, p := range h.ackedPackets {
@@ -589,7 +598,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 		for _, f := range p.StreamFrames {
 			if f.Handler != nil {
 				if bh, ok := f.Handler.(StreamFrameBatchAckHandler); ok {
-					f.Frame.PutBack()
+					h.ackedStreamFrames = append(h.ackedStreamFrames, f.Frame)
 					if bh == batchHandler {
 						batchCount++
 					} else {
@@ -608,6 +617,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 			if needCleanup {
 				hist.cleanupStart()
 			}
+			flushStreamFrames()
 			flushStreamAckBatch()
 			return nil, rmErr
 		}
@@ -621,6 +631,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(ack *wire.AckFrame, encL
 	if needCleanup {
 		hist.cleanupStart()
 	}
+	flushStreamFrames()
 	flushStreamAckBatch()
 
 	return h.ackedPackets, nil

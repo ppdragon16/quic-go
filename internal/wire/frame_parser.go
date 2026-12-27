@@ -59,9 +59,10 @@ type FrameParser struct {
 	retireConnectionIDFrame RetireConnectionIDFrame
 	pathChallengeFrame      PathChallengeFrame
 	pathResponseFrame       PathResponseFrame
-	cryptoFrame          CryptoFrame
-	datagramFrame        DatagramFrame
-	connectionCloseFrame ConnectionCloseFrame
+	cryptoFrame             CryptoFrame
+	streamFrame             StreamFrame
+	datagramFrame           DatagramFrame
+	connectionCloseFrame    ConnectionCloseFrame
 }
 
 // NewFrameParser creates a new frame parser.
@@ -114,7 +115,8 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 	var err error
 	var l int
 	if typ >= 0x8 && typ <= 0xf {
-		frame, l, err = parseStreamFrame(b, typ, v)
+		l, err = parseStreamFrame(&p.streamFrame, b, typ, v)
+		frame = &p.streamFrame
 	} else {
 		switch typ {
 		case pingFrameType:
@@ -187,9 +189,6 @@ func (p *FrameParser) parseFrame(b []byte, typ uint64, encLevel protocol.Encrypt
 		return nil, 0, err
 	}
 	if !p.isAllowedAtEncLevel(frame, encLevel) {
-		if f, ok := frame.(*StreamFrame); ok {
-			f.PutBack()
-		}
 		return nil, l, fmt.Errorf("%s not allowed at encryption level %s", reflect.TypeOf(frame).Elem().Name(), encLevel)
 	}
 	return frame, l, nil

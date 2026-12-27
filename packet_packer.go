@@ -48,9 +48,10 @@ type payload struct {
 	// datagram rides outside frames: it is pooled right after serialization
 	// and must not be retained by the sent-packet history (RFC 9221: never
 	// retransmitted). See appendPacketPayload.
-	datagram *wire.DatagramFrame
-	ack      *wire.AckFrame
-	length   protocol.ByteCount
+	datagram    []byte
+	hasDatagram bool
+	ack         *wire.AckFrame
+	length      protocol.ByteCount
 	// set by appendPacketPayload before the datagram is pooled
 	ackEliciting bool
 }
@@ -618,15 +619,28 @@ func (p *packetPacker) appendPacketLazy(
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
 	var pl payload
-	if maxPayloadSize > 0 && maxPayloadSize >= 4-protocol.ByteCount(pnLen) {
-		pl = p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, !cappedByGSO, cappedByGSO, now, v)
-	}
-	if pl.length == 0 {
-		if cappedByGSO {
+	if cappedByGSO {
+		// Never fragment STREAM/retransmission frames into a sub-MTU GSO
+		// segment; only pack a queued DATAGRAM frame if it fits.
+		if p.datagramQueue != nil && maxPayloadSize > 0 && maxPayloadSize >= 4-protocol.ByteCount(pnLen) {
+			if d, ok := p.datagramQueue.PopForPacking(maxPayloadSize, false); ok {
+				pl.datagram = d
+				pl.hasDatagram = true
+				pl.length = datagramWireLen(len(d))
+				p.numNonAckElicitingAcks = 0
+			}
+		}
+		if pl.length == 0 {
 			hasMore := p.framer.HasData() || p.retransmissionQueue.HasAppData() || (p.datagramQueue != nil && p.datagramQueue.HasData())
 			return shortHeaderPacket{}, buf, hasMore, errNothingToPack
 		}
-		return shortHeaderPacket{}, buf, false, errNothingToPack
+	} else {
+		if maxPayloadSize > 0 && maxPayloadSize >= 4-protocol.ByteCount(pnLen) {
+			pl = p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, false, now, v)
+		}
+		if pl.length == 0 {
+			return shortHeaderPacket{}, buf, false, errNothingToPack
+		}
 	}
 	hasMoreDatagrams := p.datagramQueue != nil && p.datagramQueue.HasData()
 	hasMore := p.framer.HasData() || p.retransmissionQueue.HasAppData() || hasMoreDatagrams
@@ -638,7 +652,7 @@ func (p *packetPacker) appendPacketLazy(
 			}
 			pktSize := hdrLen + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
 			useLarge := pktSize == maxPacketSize
-			if !useLarge && pl.datagram != nil && hasMoreDatagrams {
+			if !useLarge && pl.hasDatagram && hasMoreDatagrams {
 				nextLen := p.datagramQueue.PeekNextLen(v)
 				maxNextPayload := pktSize - hdrLen - protocol.ByteCount(sealer.Overhead())
 				useLarge = nextLen > 0 && nextLen <= maxNextPayload
@@ -887,7 +901,7 @@ func (p *packetPacker) maybeGetAppDataPacket(
 	// A queued DATAGRAM counts as something to send even though it no longer
 	// rides in the retained frame list -- and it makes the packet
 	// ack-eliciting, so the non-ack-eliciting-ACK counter resets.
-	if pl.datagram != nil {
+	if pl.hasDatagram {
 		p.numNonAckElicitingAcks = 0
 		return pl
 	}
@@ -946,26 +960,14 @@ func (p *packetPacker) composeNextPacket(
 	}
 
 	if p.datagramQueue != nil {
-		if f := p.datagramQueue.Peek(); f != nil {
-			size := f.Length(v)
-			if size <= maxFrameSize-pl.length { // DATAGRAM frame fits
-				pl.datagram = f
-				pl.length += size
-				p.datagramQueue.Pop()
-			} else if !hasAck && !sizeCapped {
-				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK,
-				// and the packet size wasn't artificially capped by an in-progress GSO batch
-				// or a coalesced Initial/Handshake packet.
-				// Discard this frame. There's no point in retrying this in the next packet,
-				// as it's unlikely that the available packet size will increase.
-				// The frame was dropped, never packed: return it to the pool.
-				wire.PutDatagramFrame(f)
-				p.datagramQueue.Pop()
-			}
-			// If the DATAGRAM frame was too large because the packet contained an ACK
-			// or because maxFrameSize was capped to the current GSO segment size or
-			// coalesced packet remainder, we'll try to send it out later at full maxPacketSize.
+		if d, ok := p.datagramQueue.PopForPacking(maxFrameSize-pl.length, !hasAck && !sizeCapped); ok {
+			pl.datagram = d
+			pl.hasDatagram = true
+			pl.length += datagramWireLen(len(d))
 		}
+		// If the DATAGRAM frame was too large because the packet contained an ACK
+		// or because maxFrameSize was capped to the current GSO segment size or
+		// coalesced packet remainder, we'll try to send it out later at full maxPacketSize.
 	}
 
 	if hasAck && !hasData && !hasRetransmission {
@@ -1143,9 +1145,10 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *packetBuffer, header *wire
 	startLen := len(buffer.Data)
 	expectedSize := header.GetLength(v) + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
 	if protocol.ByteCount(startLen)+expectedSize > protocol.ByteCount(buffer.Cap()) {
-		if pl.datagram != nil {
-			wire.PutDatagramFrame(pl.datagram)
+		if pl.hasDatagram {
+			putDatagramBuf(pl.datagram)
 			pl.datagram = nil
+			pl.hasDatagram = false
 		}
 		return nil, fmt.Errorf("PacketPacker BUG: long header packet too large (%d bytes, buffer cap %d bytes)", protocol.ByteCount(startLen)+expectedSize, buffer.Cap())
 	}
@@ -1245,9 +1248,10 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		var err error
 		raw, err = pl.ack.Append(raw, v)
 		if err != nil {
-			if pl.datagram != nil {
-				wire.PutDatagramFrame(pl.datagram)
+			if pl.hasDatagram {
+				putDatagramBuf(pl.datagram)
 				pl.datagram = nil
+				pl.hasDatagram = false
 			}
 			return nil, pl, err
 		}
@@ -1270,43 +1274,42 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 	// The ack-eliciting flag must be derived before the datagram is pooled:
 	// it no longer rides in the retained frame list, and it is the one
 	// property of a DATAGRAM frame the sent-packet history still needs.
-	pl.ackEliciting = pl.datagram != nil || len(pl.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(pl.frames)
+	pl.ackEliciting = pl.hasDatagram || len(pl.streamFrames) > 0 || ackhandler.HasAckElicitingFrames(pl.frames)
 	for _, f := range pl.frames {
 		var err error
 		raw, err = f.Frame.Append(raw, v)
 		if err != nil {
-			if pl.datagram != nil {
-				wire.PutDatagramFrame(pl.datagram)
+			if pl.hasDatagram {
+				putDatagramBuf(pl.datagram)
 				pl.datagram = nil
+				pl.hasDatagram = false
 			}
 			return nil, pl, err
 		}
 	}
-	if pl.datagram != nil {
-		var err error
-		raw, err = pl.datagram.Append(raw, v)
-		if err != nil {
-			wire.PutDatagramFrame(pl.datagram)
-			pl.datagram = nil
-			return nil, pl, err
-		}
-		// Send-side DATAGRAM frames are pooled (see connection.SendDatagram):
-		// the payload has been serialized into the packet buffer, so the
-		// frame -- and its Data buffer -- can return to the pool here. It is
-		// deliberately NOT retained by the sent-packet history (never
-		// retransmitted, RFC 9221), so nothing reads it afterwards. When
+	if pl.hasDatagram {
+		raw = append(raw, 0x31)
+		raw = quicvarint.Append(raw, uint64(len(pl.datagram)))
+		raw = append(raw, pl.datagram...)
+		// Send-side DATAGRAM payload buffers are pooled (see connection.SendDatagramWithPrefix):
+		// the payload has been serialized into the packet buffer, so the buffer can
+		// return to the pool here. It is deliberately NOT retained by the sent-packet
+		// history (never retransmitted, RFC 9221), so nothing reads it afterwards. When
 		// tracing or debug logging is enabled, hand them an owned snapshot.
 		if p.frameContentTracing {
-			cp := *pl.datagram
-			cp.Data = make([]byte, len(pl.datagram.Data))
-			copy(cp.Data, pl.datagram.Data)
+			cp := make([]byte, len(pl.datagram))
+			copy(cp, pl.datagram)
 			if pl.frames == nil {
 				pl.frames = ackhandler.GetFrames()
 			}
-			pl.frames = append(pl.frames, ackhandler.Frame{Frame: &cp})
+			pl.frames = append(pl.frames, ackhandler.Frame{Frame: &wire.DatagramFrame{
+				DataLenPresent: true,
+				Data:           cp,
+			}})
 		}
-		wire.PutDatagramFrame(pl.datagram)
+		putDatagramBuf(pl.datagram)
 		pl.datagram = nil
+		pl.hasDatagram = false
 	}
 	for _, f := range pl.streamFrames {
 		var err error

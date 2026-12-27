@@ -64,3 +64,22 @@ func putStreamFrame(f *StreamFrame) {
 	}
 	streamFramePool.Put(f)
 }
+
+// PutStreamFrames returns a batch of pooled StreamFrames (and their Data
+// buffers via PutBuffer) to streamFramePool in a single batched operation.
+func PutStreamFrames(fs []*StreamFrame) {
+	if len(fs) == 0 {
+		return
+	}
+	for _, f := range fs {
+		if f.putBack {
+			panic("wire.StreamFrame double-put: frame returned to the pool more than once")
+		}
+		f.putBack = true
+		if f.Data != nil {
+			quicpool.PutBuffer(f.Data)
+			f.Data = nil
+		}
+	}
+	streamFramePool.PutBatch(fs)
+}

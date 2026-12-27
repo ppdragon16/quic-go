@@ -17,11 +17,11 @@ func TestDatagramQueuePeekAndPop(t *testing.T) {
 	queue := newDatagramQueue(func() { queued = append(queued, struct{}{}) }, utils.DefaultLogger)
 	require.Nil(t, queue.Peek())
 	require.Empty(t, queued)
-	require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte("foo")}))
+	require.NoError(t, queue.Add([]byte("foo")))
 	require.Len(t, queued, 1)
-	require.Equal(t, &wire.DatagramFrame{Data: []byte("foo")}, queue.Peek())
+	require.Equal(t, []byte("foo"), queue.Peek())
 	// calling peek again returns the same datagram
-	require.Equal(t, &wire.DatagramFrame{Data: []byte("foo")}, queue.Peek())
+	require.Equal(t, []byte("foo"), queue.Peek())
 	queue.Pop()
 	require.Nil(t, queue.Peek())
 }
@@ -30,10 +30,10 @@ func TestDatagramQueueSendQueueLength(t *testing.T) {
 	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 
 	for i := 0; i < maxDatagramSendQueueLen; i++ {
-		require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
+		require.NoError(t, queue.Add([]byte{0}))
 	}
 	errChan := make(chan error, 1)
-	go func() { errChan <- queue.Add(&wire.DatagramFrame{Data: []byte("foobar")}) }()
+	go func() { errChan <- queue.Add([]byte("foobar")) }()
 
 	select {
 	case <-errChan:
@@ -63,7 +63,7 @@ func TestDatagramQueueSendQueueLength(t *testing.T) {
 	}
 	f := queue.Peek()
 	require.NotNil(t, f)
-	require.Equal(t, &wire.DatagramFrame{Data: []byte("foobar")}, f)
+	require.Equal(t, []byte("foobar"), f)
 }
 
 func TestDatagramQueueReceive(t *testing.T) {
@@ -133,10 +133,10 @@ func TestDatagramQueueClose(t *testing.T) {
 	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 
 	for i := 0; i < maxDatagramSendQueueLen; i++ {
-		require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
+		require.NoError(t, queue.Add([]byte{0}))
 	}
 	errChan1 := make(chan error, 1)
-	go func() { errChan1 <- queue.Add(&wire.DatagramFrame{Data: []byte("foobar")}) }()
+	go func() { errChan1 <- queue.Add([]byte("foobar")) }()
 	errChan2 := make(chan error, 1)
 	go func() {
 		_, err := queue.Receive(context.Background())
@@ -167,7 +167,7 @@ func TestDatagramQueueAddTimeout(t *testing.T) {
 	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 
 	for i := 0; i < maxDatagramSendQueueLen; i++ {
-		require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
+		require.NoError(t, queue.Add([]byte{0}))
 	}
 
 	old := datagramSendQueueFullTimeout
@@ -175,7 +175,7 @@ func TestDatagramQueueAddTimeout(t *testing.T) {
 	defer func() { datagramSendQueueFullTimeout = old }()
 
 	errChan := make(chan error, 1)
-	go func() { errChan <- queue.Add(&wire.DatagramFrame{Data: []byte("foobar")}) }()
+	go func() { errChan <- queue.Add([]byte("foobar")) }()
 
 	select {
 	case err := <-errChan:
@@ -186,7 +186,7 @@ func TestDatagramQueueAddTimeout(t *testing.T) {
 
 	// The connection is still alive: once the queue drains, a subsequent Add succeeds.
 	queue.Pop()
-	require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte("baz")}))
+	require.NoError(t, queue.Add([]byte("baz")))
 }
 
 // A trickle of sent notifications must not reset the queue-full deadline.
@@ -196,7 +196,7 @@ func TestDatagramQueueAddTimeoutAbsoluteDeadline(t *testing.T) {
 	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 
 	for i := 0; i < maxDatagramSendQueueLen; i++ {
-		require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
+		require.NoError(t, queue.Add([]byte{0}))
 	}
 
 	old := datagramSendQueueFullTimeout
@@ -204,7 +204,7 @@ func TestDatagramQueueAddTimeoutAbsoluteDeadline(t *testing.T) {
 	defer func() { datagramSendQueueFullTimeout = old }()
 
 	errChan := make(chan error, 1)
-	go func() { errChan <- queue.Add(&wire.DatagramFrame{Data: []byte("late")}) }()
+	go func() { errChan <- queue.Add([]byte("late")) }()
 
 	stop := make(chan struct{})
 	defer close(stop)
@@ -222,7 +222,7 @@ func TestDatagramQueueAddTimeoutAbsoluteDeadline(t *testing.T) {
 				queue.sendMx.Lock()
 				if !queue.sendQueue.Empty() {
 					_ = queue.sendQueue.PopFront()
-					queue.sendQueue.PushBack(&wire.DatagramFrame{Data: []byte{1}})
+					queue.sendQueue.PushBack([]byte{1})
 				}
 				select {
 				case queue.sent <- struct{}{}:
@@ -244,9 +244,7 @@ func TestDatagramQueueAddTimeoutAbsoluteDeadline(t *testing.T) {
 func TestDatagramQueueCloseWithErrorDrainsQueuedFrames(t *testing.T) {
 	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 
-	f := wire.GetDatagramFrame()
-	f.Data = append(f.Data, "queued"...)
-	require.NoError(t, queue.Add(f))
+	require.NoError(t, queue.Add([]byte("queued")))
 	require.NotNil(t, queue.Peek())
 
 	incoming := &wire.DatagramFrame{Data: []byte("recv")}
@@ -258,8 +256,7 @@ func TestDatagramQueueCloseWithErrorDrainsQueuedFrames(t *testing.T) {
 	_, err := queue.Receive(context.Background())
 	require.EqualError(t, err, "closed", "receive queue must be drained, not handed to Receive")
 
-	late := wire.GetDatagramFrame()
-	require.Error(t, queue.Add(late))
+	require.Error(t, queue.Add([]byte("late")))
 }
 
 // TestReceiveQueueStorageBoundedWithoutFullDrain pins the ring-buffer

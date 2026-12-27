@@ -6,20 +6,39 @@ import (
 	"golang.org/x/exp/rand"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	"github.com/daeuniverse/quic-go/internal/wire"
 )
 
 // ── Shared interface ───────────────────────────────────────────────────────
 
 type sorterBench interface {
-	Push(data []byte, offset protocol.ByteCount, frame *wire.StreamFrame) error
-	Pop() (protocol.ByteCount, []byte, *wire.StreamFrame)
+	Push(data []byte, offset protocol.ByteCount) error
+	Pop() (protocol.ByteCount, []byte)
 	HasMoreData() bool
 }
 
+type sorterV1Adapter struct{ *frameSorter }
+
+func (a sorterV1Adapter) Push(data []byte, offset protocol.ByteCount) error {
+	return a.frameSorter.Push(data, offset, nil)
+}
+func (a sorterV1Adapter) Pop() (protocol.ByteCount, []byte) {
+	off, d, _ := a.frameSorter.Pop()
+	return off, d
+}
+
+type sorterV2Adapter struct{ *frameSorter2 }
+
+func (a sorterV2Adapter) Push(data []byte, offset protocol.ByteCount) error {
+	return a.frameSorter2.Push(data, offset, nil)
+}
+func (a sorterV2Adapter) Pop() (protocol.ByteCount, []byte) {
+	off, d, _ := a.frameSorter2.Pop()
+	return off, d
+}
+
 var sorterFactories = map[string]func() sorterBench{
-	"v1_map":   func() sorterBench { return newFrameSorter() },
-	"v2_chunk": func() sorterBench { return newFrameSorter2() },
+	"v1_map":   func() sorterBench { return sorterV1Adapter{newFrameSorter()} },
+	"v2_chunk": func() sorterBench { return sorterV2Adapter{newFrameSorter2()} },
 }
 
 // ── Frame generators ───────────────────────────────────────────────────────
@@ -58,10 +77,10 @@ func benchInterleaved(b *testing.B, newSorter func() sorterBench, frames []bench
 		s := newSorter()
 		b.StartTimer()
 		for _, f := range frames {
-			s.Push(f.Data, f.offset, nil)
+			s.Push(f.Data, f.offset)
 			// Drain whatever is ready at readPos
 			for {
-				_, d, _ := s.Pop()
+				_, d := s.Pop()
 				if d == nil {
 					break
 				}

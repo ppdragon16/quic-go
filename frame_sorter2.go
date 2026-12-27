@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	"github.com/daeuniverse/quic-go/internal/wire"
+	quicpool "github.com/daeuniverse/quic-go/pool"
 )
 
 const frameChunkSize = 32
@@ -20,9 +20,9 @@ const seqBufInitial = 4
 
 // frameEntry is a single entry in a chunk.
 type frameEntry struct {
-	offset protocol.ByteCount
-	Data   []byte
-	frame  *wire.StreamFrame // nil for crypto frames; non-nil → call PutBack on cleanup
+	offset    protocol.ByteCount
+	Data      []byte
+	pooledBuf []byte // nil for crypto frames; non-nil → return to quicpool on cleanup
 }
 
 func (e *frameEntry) offsetEnd() protocol.ByteCount {
@@ -77,8 +77,8 @@ func (c *frameChunk) popFront() frameEntry {
 // Returns true if the chunk is now empty.
 func (c *frameChunk) remove(idx int) bool {
 	if idx == 0 {
-		if e := &c.entries[c.headIdx]; e.frame != nil {
-			e.frame.PutBack()
+		if e := &c.entries[c.headIdx]; e.pooledBuf != nil {
+			quicpool.PutBuffer(e.pooledBuf)
 		}
 		c.entries[c.headIdx] = frameEntry{}
 		c.headIdx++
@@ -90,8 +90,8 @@ func (c *frameChunk) remove(idx int) bool {
 		return false
 	}
 	phys := c.headIdx + idx
-	if e := &c.entries[phys]; e.frame != nil {
-		e.frame.PutBack()
+	if e := &c.entries[phys]; e.pooledBuf != nil {
+		quicpool.PutBuffer(e.pooledBuf)
 	}
 	end := c.headIdx + c.len
 	copy(c.entries[phys:], c.entries[phys+1:end])
@@ -165,11 +165,11 @@ func (q *fastQueue) full() bool  { return q.len == seqBufCap }
 
 // push appends an entry. Caller guarantees the entry is contiguous (offset == q.end,
 // or offset == readPos when queue is empty) and that the queue is not full.
-func (q *fastQueue) push(data []byte, offset protocol.ByteCount, frame *wire.StreamFrame) {
+func (q *fastQueue) push(data []byte, offset protocol.ByteCount, pooledBuf []byte) {
 	if q.len == cap(q.buf) {
 		q.grow()
 	}
-	q.buf[(q.write+q.len)&(cap(q.buf)-1)] = frameEntry{offset: offset, Data: data, frame: frame}
+	q.buf[(q.write+q.len)&(cap(q.buf)-1)] = frameEntry{offset: offset, Data: data, pooledBuf: pooledBuf}
 	q.len++
 	q.end = offset + protocol.ByteCount(len(data))
 }
@@ -275,18 +275,18 @@ func newFrameSorter2() *frameSorter2 {
 	return &frameSorter2{gapCount: 1} // trailing gap [0, MaxByteCount)
 }
 
-func (s *frameSorter2) Push(data []byte, offset protocol.ByteCount, frame *wire.StreamFrame) error {
-	err := s.push(data, offset, frame)
+func (s *frameSorter2) Push(data []byte, offset protocol.ByteCount, pooledBuf []byte) error {
+	err := s.push(data, offset, pooledBuf)
 	if err == errDuplicateStreamData {
-		if frame != nil {
-			frame.PutBack()
+		if pooledBuf != nil {
+			quicpool.PutBuffer(pooledBuf)
 		}
 		return nil
 	}
 	return err
 }
 
-func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.StreamFrame) error {
+func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, pooledBuf []byte) error {
 	if len(data) == 0 {
 		return errDuplicateStreamData
 	}
@@ -308,12 +308,12 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 		// And drain ring buffer if it can't accept this entry (full, or not contiguous).
 		if s.queue.empty() {
 			if start == s.readPos {
-				s.queue.push(data, start, frame)
+				s.queue.push(data, start, pooledBuf)
 				return nil
 			}
 		} else {
 			if start == s.queue.end && !s.queue.full() {
-				s.queue.push(data, start, frame)
+				s.queue.push(data, start, pooledBuf)
 				return nil
 			}
 			s.head, s.tail = s.queue.drainTo()
@@ -332,12 +332,12 @@ func (s *frameSorter2) push(data []byte, offset protocol.ByteCount, frame *wire.
 				delta++
 			}
 			if s.gapCount+delta > protocol.MaxStreamFrameSorterGaps {
-				if frame != nil {
-					frame.PutBack()
+				if pooledBuf != nil {
+					quicpool.PutBuffer(pooledBuf)
 				}
 				return errors.New("too many gaps in received data")
 			}
-			entry := frameEntry{offset: start, Data: data, frame: frame}
+			entry := frameEntry{offset: start, Data: data, pooledBuf: pooledBuf}
 			if s.tail.len < frameChunkSize {
 				s.tail.insert(s.tail.len, entry)
 			} else {
@@ -473,7 +473,7 @@ insert:
 	}
 
 	// ── Insert at the position (c, idx) found by the overlap walk ──
-	entry := frameEntry{offset: start, Data: data, frame: frame}
+	entry := frameEntry{offset: start, Data: data, pooledBuf: pooledBuf}
 	newEnd := start + protocol.ByteCount(len(data))
 
 	if c != nil {
@@ -525,8 +525,8 @@ insert:
 		chunk, i := s.findEntryAt(start)
 		if chunk != nil {
 			s.removeEntry(chunk, i)
-		} else if frame != nil {
-			frame.PutBack()
+		} else if pooledBuf != nil {
+			quicpool.PutBuffer(pooledBuf)
 		}
 		return errors.New("too many gaps in received data")
 	}
@@ -679,11 +679,11 @@ func (s *frameSorter2) splitChunk(c *frameChunk) {
 	}
 }
 
-func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
+func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, []byte) {
 	// Check ring buffer first.
 	if e, ok := s.queue.pop(s.readPos); ok {
 		s.readPos += protocol.ByteCount(len(e.Data))
-		return e.offset, e.Data, e.frame
+		return e.offset, e.Data, e.pooledBuf
 	}
 	if s.head == nil || s.head.len == 0 {
 		return s.readPos, nil, nil
@@ -699,7 +699,7 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 	} else {
 		s.tryMergeWithNext(s.head)
 	}
-	return offset, e.Data, e.frame
+	return offset, e.Data, e.pooledBuf
 }
 
 // Release drops every buffered entry and returns each frame's pooled data
@@ -708,16 +708,16 @@ func (s *frameSorter2) Pop() (protocol.ByteCount, []byte, *wire.StreamFrame) {
 // The sorter must not be used after Release.
 func (s *frameSorter2) Release() {
 	s.queue.drain(func(e frameEntry) {
-		if e.frame != nil {
-			e.frame.PutBack()
+		if e.pooledBuf != nil {
+			quicpool.PutBuffer(e.pooledBuf)
 		}
 	})
 	s.queue.buf = nil
 	for c := s.head; c != nil; {
 		next := c.next
 		for i := 0; i < c.len; i++ {
-			if e := c.entry(i); e.frame != nil {
-				e.frame.PutBack()
+			if e := c.entry(i); e.pooledBuf != nil {
+				quicpool.PutBuffer(e.pooledBuf)
 			}
 		}
 		freeChunk(c)

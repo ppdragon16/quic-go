@@ -144,11 +144,10 @@ func (s *connection) logShortHeaderPacket(
 	size protocol.ByteCount,
 	isCoalesced bool,
 ) {
-	if s.logger.Debug() && !isCoalesced {
-		s.logger.Debugf("-> Sending packet %d (%d bytes) for connection %s, 1-RTT (ECN: %s)", pn, size, s.logID, ecn)
-	}
-	// quic-go logging
 	if s.logger.Debug() {
+		if !isCoalesced {
+			s.logger.Debugf("-> Sending packet %d (%d bytes) for connection %s, 1-RTT (ECN: %s)", pn, size, s.logID, ecn)
+		}
 		wire.LogShortHeader(s.logger, destConnID, pn, pnLen, kp)
 		if ackFrame != nil {
 			wire.LogFrame(s.logger, ackFrame, true)

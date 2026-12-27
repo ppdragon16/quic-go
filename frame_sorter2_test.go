@@ -6,7 +6,6 @@ import (
 	"golang.org/x/exp/rand"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
-	"github.com/daeuniverse/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
 )
@@ -37,34 +36,29 @@ func TestFrameSorter2SimpleCases(t *testing.T) {
 	bar := dataGen("bar", 200)
 	foo := dataGen("foo", 200)
 
-	frame1 := &wire.StreamFrame{}
-	frame2 := &wire.StreamFrame{}
-	require.NoError(t, s.Push(bar, 200, frame2))
+	require.NoError(t, s.Push(bar, 200, bar))
 	require.True(t, s.HasMoreData())
-	require.NoError(t, s.Push(foo, 0, frame1))
+	require.NoError(t, s.Push(foo, 0, foo))
 
-	offset, data, frame := s.Pop()
+	offset, data, buf := s.Pop()
 	require.Equal(t, foo, data)
 	require.Zero(t, offset)
-	require.NotNil(t, frame)
-	frame.PutBack()
+	require.NotNil(t, buf)
 	require.True(t, s.HasMoreData())
 
-	offset, data, frame = s.Pop()
+	offset, data, buf = s.Pop()
 	require.Equal(t, bar, data)
 	require.Equal(t, protocol.ByteCount(200), offset)
-	require.NotNil(t, frame)
-	frame.PutBack()
+	require.NotNil(t, buf)
 	require.False(t, s.HasMoreData())
 
 	// now receive a duplicate
-	frame3 := &wire.StreamFrame{}
-	require.NoError(t, s.Push(foo, 0, frame3))
+	require.NoError(t, s.Push(foo, 0, foo))
 	require.False(t, s.HasMoreData())
 
 	// now receive a later frame that overlaps with the ones we already consumed
-	frame4 := &wire.StreamFrame{}
-	require.NoError(t, s.Push(dataGen("barbaz", 300), 200, frame4))
+	barbaz := dataGen("barbaz", 300)
+	require.NoError(t, s.Push(barbaz, 200, barbaz))
 	require.True(t, s.HasMoreData())
 
 	offset, data, _ = s.Pop()
@@ -93,8 +87,8 @@ func TestFrameSorter2GapHandling(t *testing.T) {
 		s := newFrameSorter2()
 		f1 := getData(ds) // 0..ds
 		f2 := getData(ds) // ds..2*ds
-		require.NoError(t, s.Push(f1, 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push(f2, ds, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(f1, 0, nil))
+		require.NoError(t, s.Push(f2, ds, nil))
 		// Pop both
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -113,8 +107,8 @@ func TestFrameSorter2GapHandling(t *testing.T) {
 		f1 := getData(ds)      // 0..ds
 		f2 := getData(ds)      // 3*ds..4*ds
 		gapFill := getData(ds) // ds..2*ds
-		require.NoError(t, s.Push(f1, 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push(f2, 3*ds, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(f1, 0, nil))
+		require.NoError(t, s.Push(f2, 3*ds, nil))
 
 		// Cannot pop past f1
 		offset, data, _ := s.Pop()
@@ -144,14 +138,14 @@ func TestFrameSorter2GapHandling(t *testing.T) {
 		s := newFrameSorter2()
 		f1 := getData(3 * ds) // 0..3ds (600 bytes)
 		f2 := getData(2 * ds) // 5*ds..7ds (1000..1400)
-		require.NoError(t, s.Push(f1, 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push(f2, 5*ds, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(f1, 0, nil))
+		require.NoError(t, s.Push(f2, 5*ds, nil))
 
 		// Overlap at 2*ds (400), which is inside f1 but not at an entry boundary.
 		// The gap starts at 3*ds (600). Since start (400) is not in a gap,
 		// data is trimmed to gap start → data[200:] at offset 600.
 		overlap := getData(2 * ds)
-		require.NoError(t, s.Push(overlap, 2*ds, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(overlap, 2*ds, nil))
 
 		// Pop: f1 is intact at 0..3ds
 		offset, data, _ := s.Pop()
@@ -189,8 +183,8 @@ func TestFrameSorter2GapHandling(t *testing.T) {
 func TestFrameSorter2DuplicateData(t *testing.T) {
 	t.Run("exact duplicate", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("foo"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("foo"), 0, &wire.StreamFrame{})) // duplicate, ignored
+		require.NoError(t, s.Push([]byte("foo"), 0, nil))
+		require.NoError(t, s.Push([]byte("foo"), 0, nil)) // duplicate, ignored
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
 		require.Equal(t, []byte("foo"), data)
@@ -200,9 +194,9 @@ func TestFrameSorter2DuplicateData(t *testing.T) {
 
 	t.Run("partial overlap at start", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("hello"), 0, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("hello"), 0, nil))
 		// Sub-range already covered
-		require.NoError(t, s.Push([]byte("he"), 0, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("he"), 0, nil))
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
 		require.Equal(t, []byte("hello"), data)
@@ -210,8 +204,8 @@ func TestFrameSorter2DuplicateData(t *testing.T) {
 
 	t.Run("longer frame replaces shorter", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("hi"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("hello"), 0, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("hi"), 0, nil))
+		require.NoError(t, s.Push([]byte("hello"), 0, nil))
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
 		require.Equal(t, []byte("hello"), data)
@@ -219,8 +213,8 @@ func TestFrameSorter2DuplicateData(t *testing.T) {
 
 	t.Run("adjacent small frames stay separate", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("foo"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("bar"), 3, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("foo"), 0, nil))
+		require.NoError(t, s.Push([]byte("bar"), 3, nil))
 		// No frame merging — each entry stays independent
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -233,9 +227,9 @@ func TestFrameSorter2DuplicateData(t *testing.T) {
 	t.Run("duplicate with large data not merged", func(t *testing.T) {
 		s := newFrameSorter2()
 		large := dataGen("data", 200)
-		require.NoError(t, s.Push(large, 0, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(large, 0, nil))
 		// Same data again at same offset — duplicate
-		require.NoError(t, s.Push(large, 0, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(large, 0, nil))
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
 		require.Equal(t, large, data)
@@ -258,7 +252,7 @@ func TestFrameSorter2ChunkSplit(t *testing.T) {
 		d[0] = byte(i >> 8)
 		d[1] = byte(i & 0xff)
 		offset := protocol.ByteCount(i * ds)
-		require.NoError(t, s.Push(d, offset, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(d, offset, nil))
 	}
 
 	for i := 0; i < n; i++ {
@@ -287,8 +281,8 @@ func TestFrameSorter2TooManyGaps(t *testing.T) {
 func TestFrameSorter2NoMerge(t *testing.T) {
 	t.Run("adjacent small frames NOT merged", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("foo"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("bar"), 3, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("foo"), 0, nil))
+		require.NoError(t, s.Push([]byte("bar"), 3, nil))
 		// No merging — each frame pops independently
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -302,8 +296,8 @@ func TestFrameSorter2NoMerge(t *testing.T) {
 		s := newFrameSorter2()
 		large1 := dataGen("aaa", 200)
 		large2 := dataGen("bbb", 200)
-		require.NoError(t, s.Push(large1, 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push(large2, 200, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(large1, 0, nil))
+		require.NoError(t, s.Push(large2, 200, nil))
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
 		require.Equal(t, large1, data)
@@ -318,8 +312,8 @@ func TestFrameSorter2NoMerge(t *testing.T) {
 		rand.Read(large)
 		small := make([]byte, 10)
 		rand.Read(small)
-		require.NoError(t, s.Push(small, 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push(large, 10, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(small, 0, nil))
+		require.NoError(t, s.Push(large, 10, nil))
 		// No merging — each pops independently
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -331,9 +325,9 @@ func TestFrameSorter2NoMerge(t *testing.T) {
 
 	t.Run("three small contiguous stay separate", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("aaa"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("bbb"), 6, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("ccc"), 3, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("aaa"), 0, nil))
+		require.NoError(t, s.Push([]byte("bbb"), 6, nil))
+		require.NoError(t, s.Push([]byte("ccc"), 3, nil))
 		// All three pop independently, in offset order
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -350,7 +344,7 @@ func TestFrameSorter2NoMerge(t *testing.T) {
 		s := newFrameSorter2()
 		for i := 0; i < 16; i++ {
 			offset := protocol.ByteCount(i * 4)
-			require.NoError(t, s.Push([]byte("test"), offset, &wire.StreamFrame{}))
+			require.NoError(t, s.Push([]byte("test"), offset, nil))
 		}
 		// Each of the 16 frames pops independently; no merging
 		for i := 0; i < 16; i++ {
@@ -410,12 +404,12 @@ func testFrameSorter2Randomized(t *testing.T, dataLen protocol.ByteCount, inject
 	s := newFrameSorter2()
 
 	for _, f := range frames {
-		require.NoError(t, s.Push(f.data, f.offset, &wire.StreamFrame{}))
+		require.NoError(t, s.Push(f.data, f.offset, nil))
 	}
 	if injectDuplicates {
 		for i := 0; i < num/10; i++ {
 			df := frames[rand.Intn(len(frames))]
-			require.NoError(t, s.Push(df.data, df.offset, &wire.StreamFrame{}))
+			require.NoError(t, s.Push(df.data, df.offset, nil))
 		}
 	}
 	if injectOverlaps {
@@ -423,22 +417,19 @@ func testFrameSorter2Randomized(t *testing.T, dataLen protocol.ByteCount, inject
 		for i := 0; i < num/3; i++ {
 			startOffset := protocol.ByteCount(rand.Intn(finalOffset))
 			endOffset := startOffset + protocol.ByteCount(rand.Intn(finalOffset-int(startOffset)))
-			require.NoError(t, s.Push(data[startOffset:endOffset], startOffset, &wire.StreamFrame{}))
+			require.NoError(t, s.Push(data[startOffset:endOffset], startOffset, nil))
 		}
 	}
 
 	// read all data
 	var read []byte
 	for {
-		offset, b, frame := s.Pop()
+		offset, b, _ := s.Pop()
 		if b == nil {
 			break
 		}
 		require.Equal(t, offset, protocol.ByteCount(len(read)))
 		read = append(read, b...)
-		if frame != nil {
-			frame.PutBack()
-		}
 	}
 
 	require.Equal(t, data, read)
@@ -455,8 +446,8 @@ func TestFrameSorter2ReadPosGaps(t *testing.T) {
 	// Push two frames with a gap. Offsets: 0, 3*ds (gap from ds to 3*ds)
 	a := dataGen("hello", int(ds))
 	b := dataGen("world", int(ds))
-	require.NoError(t, s.Push(a, 0, &wire.StreamFrame{}))    // 0..ds
-	require.NoError(t, s.Push(b, 3*ds, &wire.StreamFrame{})) // 3ds..4ds
+	require.NoError(t, s.Push(a, 0, nil))    // 0..ds
+	require.NoError(t, s.Push(b, 3*ds, nil)) // 3ds..4ds
 
 	// Consume the first frame → readPos becomes ds
 	offset, data, _ := s.Pop()
@@ -465,7 +456,7 @@ func TestFrameSorter2ReadPosGaps(t *testing.T) {
 
 	// Now readPos is ds. Push a frame that fills the ds..2ds portion of the gap.
 	gapFill := dataGen("xxxxx", int(ds))
-	require.NoError(t, s.Push(gapFill, ds, &wire.StreamFrame{}))
+	require.NoError(t, s.Push(gapFill, ds, nil))
 
 	// We can consume ds..2ds
 	offset, data, _ = s.Pop()
@@ -484,8 +475,8 @@ func TestFrameSorter2PopReadPos(t *testing.T) {
 	ds := protocol.ByteCount(200)
 	after := dataGen("foo", int(ds))
 	before := dataGen("bar", int(ds))
-	require.NoError(t, s.Push(after, ds, &wire.StreamFrame{}))
-	require.NoError(t, s.Push(before, 0, &wire.StreamFrame{}))
+	require.NoError(t, s.Push(after, ds, nil))
+	require.NoError(t, s.Push(before, 0, nil))
 
 	// Pop should return the data at readPos=0
 	offset, data, _ := s.Pop()
@@ -537,21 +528,21 @@ func TestFrameSorter2PushOverlap(t *testing.T) {
 	for i := range entry2 {
 		entry2[i] = 'c'
 	}
-	require.NoError(t, s.Push(entry1, 0, &wire.StreamFrame{}))
-	require.NoError(t, s.Push(entry2, 401, &wire.StreamFrame{}))
+	require.NoError(t, s.Push(entry1, 0, entry1))
+	require.NoError(t, s.Push(entry2, 401, entry2))
 
 	// Push [150, 350] — 200 bytes of 'b'
 	newData := make([]byte, 200)
 	for i := range newData {
 		newData[i] = 'b'
 	}
-	require.NoError(t, s.Push(newData, 150, &wire.StreamFrame{}))
+	require.NoError(t, s.Push(newData, 150, newData))
 
 	// Pop entry1: [0, 200)
-	offset, data, frame := s.Pop()
+	offset, data, buf := s.Pop()
 	require.Equal(t, protocol.ByteCount(0), offset)
 	require.Equal(t, entry1, data)
-	require.NotNil(t, frame)
+	require.NotNil(t, buf)
 
 	// Pop trimmed newData: [200, 350) — 150 bytes from newData[50:]
 	offset, data, _ = s.Pop()
@@ -575,11 +566,11 @@ func TestFrameSorter2ChunkOperations(t *testing.T) {
 	// Frame merging was removed; each entry pops independently.
 	t.Run("small contiguous frames stay separate", func(t *testing.T) {
 		s := newFrameSorter2()
-		require.NoError(t, s.Push([]byte("aa"), 0, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("bb"), 2, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("cc"), 4, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("dd"), 6, &wire.StreamFrame{}))
-		require.NoError(t, s.Push([]byte("ee"), 8, &wire.StreamFrame{}))
+		require.NoError(t, s.Push([]byte("aa"), 0, nil))
+		require.NoError(t, s.Push([]byte("bb"), 2, nil))
+		require.NoError(t, s.Push([]byte("cc"), 4, nil))
+		require.NoError(t, s.Push([]byte("dd"), 6, nil))
+		require.NoError(t, s.Push([]byte("ee"), 8, nil))
 		// Each pops independently
 		offset, data, _ := s.Pop()
 		require.Equal(t, protocol.ByteCount(0), offset)
@@ -614,7 +605,7 @@ func TestFrameSorter2ChunkOperations(t *testing.T) {
 				d[j] = val
 			}
 			copy(expected[i*ds:], d)
-			require.NoError(t, s.Push(d, protocol.ByteCount(i*ds), &wire.StreamFrame{}))
+			require.NoError(t, s.Push(d, protocol.ByteCount(i*ds), nil))
 		}
 		// Each entry stays independent (no frame merge); verify correct Pop
 		var got []byte
@@ -638,7 +629,7 @@ func TestFrameSorter2ChunkOperations(t *testing.T) {
 		for i := 19; i >= 0; i-- {
 			d := make([]byte, ds)
 			d[0] = byte('A' + i)
-			require.NoError(t, s.Push(d, protocol.ByteCount(i*ds), &wire.StreamFrame{}))
+			require.NoError(t, s.Push(d, protocol.ByteCount(i*ds), nil))
 		}
 		// Now pop the first 15. After each Pop, tryMergeWithNext is called,
 		// so when head has only 1 entry left, it absorbs the next chunk.
@@ -671,7 +662,7 @@ func TestFrameSorter2ChunkOperations(t *testing.T) {
 		for i := n - 1; i >= 0; i-- {
 			offset := protocol.ByteCount(i) * stride
 			b := []byte{byte('a' + i), byte('a' + i)}
-			require.NoError(t, s.Push(b, offset, &wire.StreamFrame{}))
+			require.NoError(t, s.Push(b, offset, nil))
 		}
 		// After 20 pushes we have 2 chunks (16 + 4), each entry isolated by gaps.
 		// No frame merge yet — entries are not contiguous.
@@ -681,7 +672,7 @@ func TestFrameSorter2ChunkOperations(t *testing.T) {
 		for i := 0; i < n-1; i++ {
 			gapOffset := protocol.ByteCount(i)*stride + 2
 			b := []byte{'x', 'x'}
-			require.NoError(t, s.Push(b, gapOffset, &wire.StreamFrame{}))
+			require.NoError(t, s.Push(b, gapOffset, nil))
 		}
 		// After all gaps filled, entries are merged into larger blobs within each
 		// chunk, leaving them sparse. tryMergeWithNext then consolidates chunks.
@@ -929,17 +920,15 @@ func TestFrameSorter2ClearsStaleSlotRefs(t *testing.T) {
 	t.Run("fastQueue.drainTo clears ring slots", func(t *testing.T) {
 		s := newFrameSorter2()
 		for i := 0; i < 4; i++ {
-			f := wire.GetStreamFrame()
-			f.Data = append(f.Data, 'a')
-			require.NoError(t, s.Push(f.Data, protocol.ByteCount(i), f))
+			b := []byte{'a'}
+			require.NoError(t, s.Push(b, protocol.ByteCount(i), b))
 		}
 		// Trigger drainTo by pushing an out-of-order frame.
-		ooo := wire.GetStreamFrame()
-		ooo.Data = append(ooo.Data, 'z')
-		require.NoError(t, s.Push(ooo.Data, 100, ooo))
+		ooo := []byte{'z'}
+		require.NoError(t, s.Push(ooo, 100, ooo))
 		for i, e := range s.queue.buf {
 			require.Nil(t, e.Data, "ring slot %d retained Data after drainTo", i)
-			require.Nil(t, e.frame, "ring slot %d retained frame after drainTo", i)
+			require.Nil(t, e.pooledBuf, "ring slot %d retained pooledBuf after drainTo", i)
 		}
 		s.Release()
 	})
@@ -948,15 +937,14 @@ func TestFrameSorter2ClearsStaleSlotRefs(t *testing.T) {
 		s := newFrameSorter2()
 		// Push frameChunkSize+1 non-contiguous frames to trigger splitChunk.
 		for i := 0; i <= frameChunkSize; i++ {
-			f := wire.GetStreamFrame()
-			f.Data = append(f.Data, 'x')
-			require.NoError(t, s.Push(f.Data, protocol.ByteCount(i*10+10), f))
+			b := []byte{'x'}
+			require.NoError(t, s.Push(b, protocol.ByteCount(i*10+10), b))
 		}
 		require.NotNil(t, s.head)
 		require.NotNil(t, s.head.next)
 		for i := s.head.len; i < frameChunkSize; i++ {
 			require.Nil(t, s.head.entries[i].Data, "chunk slot %d retained Data after splitChunk", i)
-			require.Nil(t, s.head.entries[i].frame, "chunk slot %d retained frame after splitChunk", i)
+			require.Nil(t, s.head.entries[i].pooledBuf, "chunk slot %d retained pooledBuf after splitChunk", i)
 		}
 		s.Release()
 	})
@@ -1075,9 +1063,8 @@ func TestFrameSorter2TailFastPathInvariants(t *testing.T) {
 			require.NoError(t, s2.Push([]byte("a"), protocol.ByteCount(i*10), nil))
 		}
 		assertTailAndGapInvariants(t, s2)
-		f := wire.GetStreamFrame()
-		f.Data = append(f.Data, 'b')
-		err := s2.Push(f.Data, protocol.ByteCount(protocol.MaxStreamFrameSorterGaps*10), f)
+		b := []byte{'b'}
+		err := s2.Push(b, protocol.ByteCount(protocol.MaxStreamFrameSorterGaps*10), b)
 		require.EqualError(t, err, "too many gaps in received data")
 		assertTailAndGapInvariants(t, s2)
 		s2.Release()

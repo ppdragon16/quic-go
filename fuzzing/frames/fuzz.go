@@ -55,7 +55,6 @@ func Fuzz(data []byte) int {
 		// We accept empty STREAM frames, but we don't write them.
 		if sf, ok := f.(*wire.StreamFrame); ok {
 			if sf.DataLen() == 0 {
-				sf.PutBack()
 				continue
 			}
 		}
@@ -70,9 +69,6 @@ func Fuzz(data []byte) int {
 		frameLen := protocol.ByteCount(len(b) - startLen)
 		if f.Length(version) != frameLen {
 			panic(fmt.Sprintf("inconsistent frame length for %#v: expected %d, got %d", f, frameLen, f.Length(version)))
-		}
-		if sf, ok := f.(*wire.StreamFrame); ok {
-			sf.PutBack()
 		}
 		if frameLen > protocol.ByteCount(parsedLen) {
 			panic(fmt.Sprintf("serialized length (%d) is longer than parsed length (%d)", len(b), parsedLen))

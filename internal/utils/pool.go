@@ -120,6 +120,32 @@ func (p *Pool[T]) Put(v T) {
 	}
 }
 
+// PutBatch returns a slice of values to the pool, acquiring each shard mutex
+// at most once while filling it. Values beyond the pool bound are dropped.
+func (p *Pool[T]) PutBatch(vs []T) {
+	if len(vs) == 0 {
+		return
+	}
+	nShards := len(p.shards)
+	start := shardHint(p.shardMask)
+	idx := 0
+	for off := 0; off < nShards && idx < len(vs); off++ {
+		s := &p.shards[(start+off)&int(p.shardMask)]
+		if int(s.count.Load()) >= s.max {
+			continue
+		}
+		s.mu.Lock()
+		space := s.max - len(s.buf)
+		if space > 0 {
+			n := min(space, len(vs)-idx)
+			s.buf = append(s.buf, vs[idx:idx+n]...)
+			s.count.Store(int32(len(s.buf)))
+			idx += n
+		}
+		s.mu.Unlock()
+	}
+}
+
 // Len reports how many values the pool currently retains (diagnostics/tests).
 func (p *Pool[T]) Len() int {
 	total := 0
