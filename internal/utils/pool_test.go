@@ -135,6 +135,22 @@ func TestPoolTrim(t *testing.T) {
 		}
 	})
 
+	t.Run("caps warmPerShard at 16 for large pools", func(t *testing.T) {
+		p := NewPool(func() *pooledObj { return &pooledObj{} }, 4096)
+		if p.warmPerShard != 16 {
+			t.Fatalf("warmPerShard = %d, want 16", p.warmPerShard)
+		}
+		for i := range 2048 {
+			p.Put(&pooledObj{v: i})
+		}
+		_ = p.Trim()
+		_ = p.Trim()
+		// 8 shards * 16 warmPerShard = 128 max retained after two idle trims.
+		if got := p.Len(); got > 128 {
+			t.Fatalf("Len after two idle trims = %d, want <= 128", got)
+		}
+	})
+
 	t.Run("concurrent Get Put PutBatch Trim", func(t *testing.T) {
 		p := NewPool(func() *pooledObj { return &pooledObj{} }, 128)
 		var wg sync.WaitGroup

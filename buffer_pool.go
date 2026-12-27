@@ -12,6 +12,7 @@ import (
 
 	"github.com/daeuniverse/quic-go/internal/ackhandler"
 	"github.com/daeuniverse/quic-go/internal/protocol"
+	"github.com/daeuniverse/quic-go/internal/utils"
 	"github.com/daeuniverse/quic-go/internal/wire"
 )
 
@@ -755,7 +756,10 @@ func initPools() {
 	// GC-cleared overflow pool, so an idle process's peak memory is actually
 	// released on the next GC.
 	go func() {
-		const sweepIntervalTicks = poolTTLTicks / 2
+		const (
+			sweepIntervalTicks = poolTTLTicks / 2
+			trimIntervalTicks  = 30
+		)
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for range t.C {
@@ -763,8 +767,11 @@ func initPools() {
 			if tick%sweepIntervalTicks == 0 {
 				bufferPool.sweep(tick)
 				largeBufferPool.sweep(tick)
+			}
+			if tick%trimIntervalTicks == 0 {
 				ackhandler.TrimPools()
 				wire.TrimPools()
+				utils.TrimTimerPool()
 			}
 		}
 	}()

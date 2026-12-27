@@ -62,6 +62,8 @@ func NewPool[T any](newFn func() T, max int) *Pool[T] {
 	warm := base / 8
 	if warm < 1 {
 		warm = 1
+	} else if warm > 16 {
+		warm = 16
 	}
 	return &Pool[T]{
 		shards:       shards,
