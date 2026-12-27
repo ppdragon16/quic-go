@@ -10,7 +10,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/daeuniverse/quic-go/internal/ackhandler"
 	"github.com/daeuniverse/quic-go/internal/protocol"
+	"github.com/daeuniverse/quic-go/internal/wire"
 )
 
 type packetBuffer struct {
@@ -761,6 +763,8 @@ func initPools() {
 			if tick%sweepIntervalTicks == 0 {
 				bufferPool.sweep(tick)
 				largeBufferPool.sweep(tick)
+				ackhandler.TrimPools()
+				wire.TrimPools()
 			}
 		}
 	}()

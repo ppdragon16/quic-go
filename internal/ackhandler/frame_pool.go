@@ -43,3 +43,11 @@ func PutStreamFrames(streamFrames []StreamFrame) {
 	clear(streamFrames)
 	streamFramesPool.Put(streamFrames[:0])
 }
+
+// TrimPools releases idle entries retained by the ackhandler frame and packet
+// pools since the previous TrimPools call while keeping a warm floor.
+func TrimPools() {
+	framesPool.Trim()
+	streamFramesPool.Trim()
+	packetPool.Trim()
+}

@@ -117,3 +117,52 @@ func TestPutFramesRejectsNilOversizedAndClearsPointers(t *testing.T) {
 		t.Fatal("PutStreamFrames retained non-nil element pointers")
 	}
 }
+
+func TestTrimPoolsReclaimsBurst(t *testing.T) {
+	// Fill packetPool well past its warm floor (~512 total across 8 shards).
+	ps := make([]*packet, packetPoolMax)
+	for i := range ps {
+		ps[i] = &packet{}
+	}
+	for _, p := range ps {
+		packetPool.Put(p)
+	}
+	fs := make([][]Frame, 1024)
+	for i := range fs {
+		fs[i] = make([]Frame, 0, frameSlicePoolMinCap)
+	}
+	for _, f := range fs {
+		framesPool.Put(f)
+	}
+	sfs := make([][]StreamFrame, 1024)
+	for i := range sfs {
+		sfs[i] = make([]StreamFrame, 0, frameSlicePoolMinCap)
+	}
+	for _, sf := range sfs {
+		streamFramesPool.Put(sf)
+	}
+
+	before := packetPool.Len()
+	// First sweep arms minLen; second idle sweep trims down toward warm floor.
+	TrimPools()
+	TrimPools()
+	after := packetPool.Len()
+	if after >= before {
+		t.Fatalf("expected packetPool to trim after two idle sweeps: before=%d after=%d", before, after)
+	}
+	if p := getPacket(); p == nil {
+		t.Fatal("getPacket returned nil after TrimPools")
+	} else {
+		putPacket(p)
+	}
+	if f := GetFrames(); cap(f) < frameSlicePoolMinCap {
+		t.Fatalf("GetFrames returned cap=%d after TrimPools", cap(f))
+	} else {
+		PutFrames(f)
+	}
+	if sf := GetStreamFrames(); cap(sf) < frameSlicePoolMinCap {
+		t.Fatalf("GetStreamFrames returned cap=%d after TrimPools", cap(sf))
+	} else {
+		PutStreamFrames(sf)
+	}
+}

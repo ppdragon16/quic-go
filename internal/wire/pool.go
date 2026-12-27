@@ -83,3 +83,10 @@ func PutStreamFrames(fs []*StreamFrame) {
 	}
 	streamFramePool.PutBatch(fs)
 }
+
+// TrimPools releases idle entries retained by the wire frame pools since the
+// previous TrimPools call while keeping a warm floor.
+func TrimPools() {
+	streamFramePool.Trim()
+	datagramFramePool.Trim()
+}
