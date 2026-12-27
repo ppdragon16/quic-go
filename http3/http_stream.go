@@ -43,12 +43,18 @@ type RequestStream interface {
 	ReadResponse() (*http.Response, error)
 }
 
+var dataFrameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, protocol.MaxPacketBufferSize)
+		return &b
+	},
+}
+
 type stream struct {
 	quic.Stream
 	conn *connection
 
-	fp  frameParser
-	buf []byte // used as a temporary buffer when writing the HTTP/3 frame headers
+	fp frameParser
 
 	bytesRemainingInFrame uint64
 
@@ -159,13 +165,17 @@ func (s *stream) Write(b []byte) (int, error) {
 	if s.writeBroken {
 		return 0, s.writeErr
 	}
-	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf[:0])
-	hdrLen := len(s.buf)
+	bp := dataFrameBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	buf = (&dataFrame{Length: uint64(len(b))}).Append(buf)
+	hdrLen := len(buf)
 	// Coalesce the DATA frame header with the first MTU-sized chunk to avoid
 	// sending a standalone tiny header write (extra StreamFrame, lock, wake).
 	first := min(len(b), protocol.MaxPacketBufferSize-hdrLen)
-	s.buf = append(s.buf, b[:first]...)
-	n, err := s.Stream.Write(s.buf)
+	buf = append(buf, b[:first]...)
+	n, err := s.Stream.Write(buf)
+	// Return the pooled buffer before any second (potentially blocking) write.
+	dataFrameBufPool.Put(bp)
 	written := max(0, n-hdrLen)
 	if err != nil {
 		if n > 0 {
@@ -209,6 +219,8 @@ type requestStream struct {
 	useCount           *atomic.Int64
 	disableCompression bool
 	response           *http.Response
+	inlineResponse     http.Response
+	inlineState        stateTrackingStream
 	trace              *httptrace.ClientTrace
 
 	sentRequest   bool

@@ -54,10 +54,11 @@ type connection struct {
 
 	decoder *qpack.Decoder
 
-	streamMx        sync.Mutex
-	streams         map[protocol.StreamID]*datagrammer
-	activeStreams   int
-	datagramRecvErr error
+	streamMx         sync.Mutex
+	streams          map[protocol.StreamID]*datagrammer
+	streamsDeleteGen atomic.Uint64
+	activeStreams    int
+	datagramRecvErr  error
 
 	settings         *Settings
 	receivedSettings chan struct{}
@@ -202,7 +203,10 @@ func (c *connection) clearStream(id quic.StreamID) {
 	var dg *datagrammer
 	if c.streams != nil {
 		dg = c.streams[id]
-		delete(c.streams, id)
+		if dg != nil {
+			delete(c.streams, id)
+			c.streamsDeleteGen.Add(1)
+		}
 	}
 	if c.activeStreams > 0 {
 		c.activeStreams--
@@ -231,6 +235,13 @@ func (c *connection) openRequestStream(
 	if err != nil {
 		return nil, err
 	}
+	rs := &requestStream{
+		requestWriter:      requestWriter,
+		decoder:            c.decoder,
+		disableCompression: disableCompression,
+		maxHeaderBytes:     maxHeaderBytes,
+		trace:              httptrace.ContextClientTrace(ctx),
+	}
 	var datagrams *datagrammer
 	qstr := str
 	if c.enableDatagrams {
@@ -243,26 +254,19 @@ func (c *connection) openRequestStream(
 		if recvErr != nil {
 			datagrams.SetReceiveError(recvErr)
 		}
-		qstr = newStateTrackingStream(str, c, datagrams)
+		initStateTrackingStream(&rs.inlineState, str, c, datagrams)
+		qstr = &rs.inlineState
 	}
-	rsp := &http.Response{}
-	trace := httptrace.ContextClientTrace(ctx)
-	return &requestStream{
-		stream: stream{
-			Stream:          qstr,
-			conn:            c,
-			fp:              frameParser{r: qstr, conn: c},
-			datagrams:       datagrams,
-			trailerRsp:      rsp,
-			maxTrailerBytes: maxHeaderBytes,
-		},
-		requestWriter:      requestWriter,
-		decoder:            c.decoder,
-		disableCompression: disableCompression,
-		maxHeaderBytes:     maxHeaderBytes,
-		response:           rsp,
-		trace:              trace,
-	}, nil
+	rs.stream = stream{
+		Stream:          qstr,
+		conn:            c,
+		fp:              frameParser{r: qstr, conn: c},
+		datagrams:       datagrams,
+		trailerRsp:      &rs.inlineResponse,
+		maxTrailerBytes: maxHeaderBytes,
+	}
+	rs.response = &rs.inlineResponse
+	return rs, nil
 }
 
 func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http.Header, error) {
@@ -500,6 +504,7 @@ func (c *connection) failAllDatagramReceivers(err error) {
 			dgs = append(dgs, dg)
 		}
 	}
+	c.streamsDeleteGen.Add(1)
 	c.streamMx.Unlock()
 	for _, dg := range dgs {
 		dg.SetReceiveError(err)
@@ -511,6 +516,12 @@ func (c *connection) ReleaseDatagram(data []byte) {
 }
 
 func (c *connection) receiveDatagrams() error {
+	var cache [8]struct {
+		id    protocol.StreamID
+		dg    *datagrammer
+		valid bool
+	}
+	cacheGen := c.streamsDeleteGen.Load()
 	for {
 		b, err := c.Connection.ReceiveDatagram(context.Background())
 		if err != nil {
@@ -533,17 +544,43 @@ func (c *connection) receiveDatagrams() error {
 			return derr
 		}
 		streamID := protocol.StreamID(4 * quarterStreamID)
-		c.streamMx.Lock()
-		dg, ok := c.streams[streamID]
-		if !ok || dg == nil {
-			// The stream is not registered (yet) or datagrams are disabled:
-			// the datagram cannot be routed, but dropping the receive loop
-			// would silently kill datagram delivery for every other stream.
-			c.streamMx.Unlock()
-			c.Connection.ReleaseDatagram(b)
-			continue
+		slot := int(quarterStreamID & 7)
+		var dg *datagrammer
+		if gen := c.streamsDeleteGen.Load(); gen != cacheGen {
+			clear(cache[:])
+			cacheGen = gen
+		} else if e := &cache[slot]; e.valid && e.id == streamID {
+			dg = e.dg
 		}
-		c.streamMx.Unlock()
+		if dg == nil {
+			c.streamMx.Lock()
+			var ok bool
+			dg, ok = c.streams[streamID]
+			genAtLookup := c.streamsDeleteGen.Load()
+			c.streamMx.Unlock()
+			if !ok || dg == nil {
+				// The stream is not registered (yet) or datagrams are disabled:
+				// the datagram cannot be routed, but dropping the receive loop
+				// would silently kill datagram delivery for every other stream.
+				c.Connection.ReleaseDatagram(b)
+				continue
+			}
+			if genAtLookup == cacheGen {
+				cache[slot] = struct {
+					id    protocol.StreamID
+					dg    *datagrammer
+					valid bool
+				}{id: streamID, dg: dg, valid: true}
+			} else if c.streamsDeleteGen.Load() == genAtLookup {
+				clear(cache[:])
+				cacheGen = genAtLookup
+				cache[slot] = struct {
+					id    protocol.StreamID
+					dg    *datagrammer
+					valid bool
+				}{id: streamID, dg: dg, valid: true}
+			}
+		}
 		// Keep the pooled buffer's cap: ReleaseDatagram only returns buffers
 		// whose cap is MaxPacketBufferSize, and b[n:] would shrink it. Move
 		// the payload to the front instead.

@@ -32,6 +32,7 @@ type stateTrackingStream struct {
 	clearer       streamClearer
 	setter        errorSetter
 	stopAfterFunc func() bool
+	br            io.ByteReader
 }
 
 type streamClearer interface {
@@ -44,17 +45,19 @@ type errorSetter interface {
 }
 
 func newStateTrackingStream(s quic.Stream, clearer streamClearer, setter errorSetter) *stateTrackingStream {
-	t := &stateTrackingStream{
-		Stream:  s,
-		clearer: clearer,
-		setter:  setter,
-	}
+	t := &stateTrackingStream{}
+	initStateTrackingStream(t, s, clearer, setter)
+	return t
+}
 
+func initStateTrackingStream(t *stateTrackingStream, s quic.Stream, clearer streamClearer, setter errorSetter) {
+	t.Stream = s
+	t.clearer = clearer
+	t.setter = setter
+	t.br, _ = s.(io.ByteReader)
 	t.stopAfterFunc = context.AfterFunc(s.Context(), func() {
 		t.closeSend(context.Cause(s.Context()))
 	})
-
-	return t
 }
 
 func (s *stateTrackingStream) closeSend(e error) {
@@ -131,8 +134,8 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
 func (s *stateTrackingStream) ReadByte() (byte, error) {
 	var b byte
 	var err error
-	if br, ok := s.Stream.(io.ByteReader); ok {
-		b, err = br.ReadByte()
+	if s.br != nil {
+		b, err = s.br.ReadByte()
 	} else {
 		var buf [1]byte
 		gotByte := false

@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -17,6 +18,20 @@ import (
 	"github.com/daeuniverse/quic-go/internal/wire"
 	"github.com/daeuniverse/quic-go/logging"
 )
+
+type handlerCacheEntry struct {
+	connID  protocol.ConnectionID
+	handler packetHandler
+	valid   bool
+}
+
+func handlerCacheSlot(id protocol.ConnectionID) int {
+	b := id.Bytes()
+	if len(b) == 0 {
+		return 0
+	}
+	return int((b[0] ^ b[len(b)-1]) & 15)
+}
 
 // ErrTransportClosed is returned by the Transport's Listen or Dial method after it was closed.
 var ErrTransportClosed = &errTransportClosed{}
@@ -127,7 +142,11 @@ type Transport struct {
 	// Tracer.Close is called when the transport is closed.
 	Tracer *logging.Tracer
 
-	handlerMap packetHandlerManager
+	handlerMap         packetHandlerManager
+	concreteHandlerMap *packetHandlerMap
+	// Single-goroutine (listen loop) direct-mapped demux cache.
+	handlerCacheGen uint64
+	handlerCache    [16]handlerCacheEntry
 
 	mutex    sync.Mutex
 	initOnce sync.Once
@@ -450,6 +469,7 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		if t.handlerMap == nil { // allows mocking the handlerMap in tests
 			t.handlerMap = newPacketHandlerMap(t.enqueueClosePacket, t.logger)
 		}
+		t.concreteHandlerMap, _ = t.handlerMap.(*packetHandlerMap)
 		t.listening = make(chan struct{})
 
 		t.closeQueue = make(chan closePacket, 4)
@@ -682,11 +702,40 @@ func (t *Transport) listen(conn rawConn) {
 	}
 }
 
+func (t *Transport) lookupHandler(connID protocol.ConnectionID) (packetHandler, bool) {
+	hm := t.concreteHandlerMap
+	if hm == nil {
+		return t.handlerMap.Get(connID)
+	}
+	gen := hm.gen.Load()
+	if gen != t.handlerCacheGen {
+		clear(t.handlerCache[:])
+		t.handlerCacheGen = gen
+	}
+	slot := handlerCacheSlot(connID)
+	if e := &t.handlerCache[slot]; e.valid && e.connID == connID {
+		return e.handler, true
+	}
+	handler, genAtLookup, ok := hm.getWithGen(connID)
+	if !ok {
+		return nil, false
+	}
+	if genAtLookup == t.handlerCacheGen {
+		t.handlerCache[slot] = handlerCacheEntry{connID: connID, handler: handler, valid: true}
+	} else if hm.gen.Load() == genAtLookup {
+		clear(t.handlerCache[:])
+		t.handlerCacheGen = genAtLookup
+		t.handlerCache[slot] = handlerCacheEntry{connID: connID, handler: handler, valid: true}
+	}
+	return handler, true
+}
+
 func (t *Transport) handlePacketBatch(pkts []receivedPacket) {
 	if len(pkts) == 1 {
 		t.handlePacket(pkts[0])
 		return
 	}
+	cidLen := t.connIDLen
 	for i := 0; i < len(pkts); {
 		p := pkts[i]
 		if len(p.data) == 0 {
@@ -694,12 +743,14 @@ func (t *Transport) handlePacketBatch(pkts []receivedPacket) {
 			i++
 			continue
 		}
-		if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {
+		first := p.data[0]
+		isLong := wire.IsLongHeaderPacket(first)
+		if !isLong && !wire.IsPotentialQUICPacket(first) {
 			t.handleNonQUICPacket(p)
 			i++
 			continue
 		}
-		connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
+		connID, err := wire.ParseConnectionID(p.data, cidLen)
 		if err != nil {
 			t.logger.Debugf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
 			if t.Tracer != nil && t.Tracer.DroppedPacket != nil {
@@ -711,20 +762,37 @@ func (t *Transport) handlePacketBatch(pkts []receivedPacket) {
 		}
 
 		// Look up the handler once and coalesce any consecutive packets sharing
-		// the same connection ID so handlerMap.RLock and PushBatch run once per run.
-		handler, ok := t.handlerMap.Get(connID)
+		// the same connection ID so handler lookup and PushBatch run once per run.
+		handler, ok := t.lookupHandler(connID)
 		if !ok {
 			t.handleUnknownConnIDPacket(p, connID)
 			i++
 			continue
 		}
+		var shortCID []byte
+		if !isLong && cidLen > 0 {
+			shortCID = p.data[1 : 1+cidLen]
+		}
 		j := i + 1
 		for j < len(pkts) {
 			next := pkts[j]
-			if len(next.data) == 0 || (!wire.IsPotentialQUICPacket(next.data[0]) && !wire.IsLongHeaderPacket(next.data[0])) {
+			if len(next.data) == 0 {
 				break
 			}
-			nextCID, err := wire.ParseConnectionID(next.data, t.connIDLen)
+			nf := next.data[0]
+			if !wire.IsLongHeaderPacket(nf) {
+				if !wire.IsPotentialQUICPacket(nf) {
+					break
+				}
+				if shortCID != nil {
+					if len(next.data) < 1+cidLen || !bytes.Equal(next.data[1:1+cidLen], shortCID) {
+						break
+					}
+					j++
+					continue
+				}
+			}
+			nextCID, err := wire.ParseConnectionID(next.data, cidLen)
 			if err != nil || nextCID != connID {
 				break
 			}
@@ -763,7 +831,7 @@ func (t *Transport) handlePacket(p receivedPacket) {
 	}
 
 	// If there's a connection associated with the connection ID, pass the packet there.
-	if handler, ok := t.handlerMap.Get(connID); ok {
+	if handler, ok := t.lookupHandler(connID); ok {
 		handler.handlePacket(p)
 		return
 	}

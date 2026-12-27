@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
@@ -44,6 +45,7 @@ type packetHandlerMap struct {
 	mutex       sync.RWMutex
 	handlers    map[protocol.ConnectionID]packetHandler
 	resetTokens map[protocol.StatelessResetToken] /* stateless reset token */ packetHandler
+	gen         atomic.Uint64 // incremented on every delete/replace/retire/close under mutex
 
 	closed    bool
 	closeChan chan struct{}
@@ -106,6 +108,14 @@ func (h *packetHandlerMap) Get(id protocol.ConnectionID) (packetHandler, bool) {
 	return handler, ok
 }
 
+func (h *packetHandlerMap) getWithGen(id protocol.ConnectionID) (packetHandler, uint64, bool) {
+	h.mutex.RLock()
+	handler, ok := h.handlers[id]
+	gen := h.gen.Load()
+	h.mutex.RUnlock()
+	return handler, gen, ok
+}
+
 func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) bool /* was added */ {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
@@ -154,6 +164,7 @@ func (h *packetHandlerMap) isClosedOrHasID(id protocol.ConnectionID) (closed boo
 func (h *packetHandlerMap) Remove(id protocol.ConnectionID) {
 	h.mutex.Lock()
 	delete(h.handlers, id)
+	h.gen.Add(1)
 	h.mutex.Unlock()
 	h.logger.Debugf("Removing connection ID %s.", id)
 }
@@ -171,6 +182,7 @@ func (h *packetHandlerMap) Retire(id protocol.ConnectionID) {
 		h.mutex.Lock()
 		if h.handlers[id] == expected {
 			delete(h.handlers, id)
+			h.gen.Add(1)
 		}
 		h.mutex.Unlock()
 		h.logger.Debugf("Removing connection ID %s after it has been retired.", id)
@@ -202,15 +214,21 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 	for _, id := range ids {
 		h.handlers[id] = handler
 	}
+	h.gen.Add(1)
 	h.mutex.Unlock()
 	h.logger.Debugf("Replacing connection for connection IDs %s with a closed connection.", ids)
 
 	time.AfterFunc(h.deleteRetiredConnsAfter, func() {
 		h.mutex.Lock()
+		deleted := false
 		for _, id := range ids {
 			if h.handlers[id] == handler {
 				delete(h.handlers, id)
+				deleted = true
 			}
+		}
+		if deleted {
+			h.gen.Add(1)
 		}
 		h.mutex.Unlock()
 		h.logger.Debugf("Removing connection IDs %s for a closed connection after it has been retired.", ids)
@@ -257,6 +275,7 @@ func (h *packetHandlerMap) Close(e error) {
 		}(handler)
 	}
 	h.closed = true
+	h.gen.Add(1)
 	h.mutex.Unlock()
 	wg.Wait()
 }

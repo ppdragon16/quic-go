@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/wire"
@@ -18,6 +19,14 @@ type outgoingStreamsMap[T outgoingStream] struct {
 
 	streamType protocol.StreamType
 	streams    map[protocol.StreamNum]T
+	deleteGen  atomic.Uint64
+	// Single-goroutine (connection run loop) direct-mapped lookup cache.
+	cacheGen    uint64
+	lookupCache [8]struct {
+		num    protocol.StreamNum
+		stream T
+		valid  bool
+	}
 
 	openQueue      map[uint64]chan struct{}
 	lowestInQueue  uint64
@@ -179,6 +188,12 @@ func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
 }
 
 func (m *outgoingStreamsMap[T]) GetStream(num protocol.StreamNum) (T, error) {
+	gen := m.deleteGen.Load()
+	if gen == m.cacheGen {
+		if slot := &m.lookupCache[num&7]; slot.valid && slot.num == num {
+			return slot.stream, nil
+		}
+	}
 	m.mutex.RLock()
 	if num >= m.nextStream {
 		m.mutex.RUnlock()
@@ -187,8 +202,26 @@ func (m *outgoingStreamsMap[T]) GetStream(num protocol.StreamNum) (T, error) {
 			nums:    []protocol.StreamNum{num},
 		}
 	}
-	s := m.streams[num]
+	s, ok := m.streams[num]
+	genAtLookup := m.deleteGen.Load()
 	m.mutex.RUnlock()
+	if ok {
+		if genAtLookup == m.cacheGen {
+			m.lookupCache[num&7] = struct {
+				num    protocol.StreamNum
+				stream T
+				valid  bool
+			}{num: num, stream: s, valid: true}
+		} else if m.deleteGen.Load() == genAtLookup {
+			clear(m.lookupCache[:])
+			m.cacheGen = genAtLookup
+			m.lookupCache[num&7] = struct {
+				num    protocol.StreamNum
+				stream T
+				valid  bool
+			}{num: num, stream: s, valid: true}
+		}
+	}
 	return s, nil
 }
 
@@ -196,13 +229,15 @@ func (m *outgoingStreamsMap[T]) DeleteStream(num protocol.StreamNum) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	if _, ok := m.streams[num]; !ok {
+	before := len(m.streams)
+	delete(m.streams, num)
+	if len(m.streams) == before {
 		return streamError{
 			message: "tried to delete unknown outgoing stream %d",
 			nums:    []protocol.StreamNum{num},
 		}
 	}
-	delete(m.streams, num)
+	m.deleteGen.Add(1)
 	return nil
 }
 
@@ -262,6 +297,7 @@ func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 		return
 	}
 	m.closeErr = err
+	m.deleteGen.Add(1)
 	for _, str := range m.streams {
 		str.closeForShutdown(err)
 	}

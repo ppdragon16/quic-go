@@ -33,51 +33,109 @@ type frameParser struct {
 	// per-frame heap allocations on the streaming DATA/HEADERS read path. Callers
 	// do not retain the returned pointer across subsequent ParseNext calls.
 	cbr          countingByteReader
+	hdrBuf       [9]byte
 	dataFrame    dataFrame
 	headersFrame headersFrame
 }
 
-func (p *frameParser) ParseNext() (frame, error) {
-	if p.qr == nil {
-		p.qr = quicvarint.NewReader(p.r)
+func (p *frameParser) readHeader() (uint64, uint64, error) {
+	// Read 2 bytes: byte 0 is the start of type, and if type is 1 byte (the
+	// common HTTP/3 case for DATA/HEADERS/SETTINGS/etc.), byte 1 is the start
+	// of length.
+	n, err := io.ReadFull(p.r, p.hdrBuf[:2])
+	if err != nil {
+		if n == 0 && errors.Is(err, io.EOF) {
+			return 0, 0, io.EOF
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, 0, io.ErrUnexpectedEOF
+		}
+		return 0, 0, err
 	}
-	qr := p.qr
-	for {
-		p.cbr.ByteReader = qr
-		p.cbr.Read = 0
-		t, err := quicvarint.Read(&p.cbr)
-		if err != nil {
-			if errors.Is(err, io.EOF) && p.cbr.Read > 0 {
-				err = io.ErrUnexpectedEOF
+	tLen := 1 << (p.hdrBuf[0] >> 6)
+	var t uint64
+	var lFirst byte
+	if tLen == 1 {
+		t = uint64(p.hdrBuf[0])
+		lFirst = p.hdrBuf[1]
+	} else {
+		// p.hdrBuf[0:2] already holds the first 2 bytes of t; read the remaining
+		// (tLen - 2) bytes of t plus the first byte of l.
+		rem := tLen - 1
+		if _, err := io.ReadFull(p.r, p.hdrBuf[2:2+rem]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, 0, io.ErrUnexpectedEOF
 			}
-			if p.unknownFrameHandler != nil {
-				hijacked, err := p.unknownFrameHandler(0, err)
-				if err != nil {
-					return nil, err
+			return 0, 0, err
+		}
+		t, _, err = quicvarint.Parse(p.hdrBuf[:tLen])
+		if err != nil {
+			return 0, 0, err
+		}
+		lFirst = p.hdrBuf[tLen]
+	}
+	lLen := 1 << (lFirst >> 6)
+	if lLen == 1 {
+		return t, uint64(lFirst), nil
+	}
+	p.hdrBuf[0] = lFirst
+	if _, err := io.ReadFull(p.r, p.hdrBuf[1:lLen]); err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, 0, io.ErrUnexpectedEOF
+		}
+		return 0, 0, err
+	}
+	l, _, err := quicvarint.Parse(p.hdrBuf[:lLen])
+	return t, l, err
+}
+
+func (p *frameParser) ParseNext() (frame, error) {
+	for {
+		var t, l uint64
+		var err error
+		if p.unknownFrameHandler == nil {
+			t, l, err = p.readHeader()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			if p.qr == nil {
+				p.qr = quicvarint.NewReader(p.r)
+			}
+			p.cbr.ByteReader = p.qr
+			p.cbr.Read = 0
+			t, err = quicvarint.Read(&p.cbr)
+			if err != nil {
+				if errors.Is(err, io.EOF) && p.cbr.Read > 0 {
+					err = io.ErrUnexpectedEOF
+				}
+				hijacked, herr := p.unknownFrameHandler(0, err)
+				if herr != nil {
+					return nil, herr
 				}
 				if hijacked {
 					return nil, errHijacked
 				}
-			}
-			return nil, err
-		}
-		// Call the unknownFrameHandler for frames not defined in the HTTP/3 spec
-		if t > 0xd && p.unknownFrameHandler != nil {
-			hijacked, err := p.unknownFrameHandler(FrameType(t), nil)
-			if err != nil {
 				return nil, err
 			}
-			if hijacked {
-				return nil, errHijacked
+			// Call the unknownFrameHandler for frames not defined in the HTTP/3 spec
+			if t > 0xd {
+				hijacked, herr := p.unknownFrameHandler(FrameType(t), nil)
+				if herr != nil {
+					return nil, herr
+				}
+				if hijacked {
+					return nil, errHijacked
+				}
+				// If the unknownFrameHandler didn't process the frame, it is our responsibility to skip it.
 			}
-			// If the unknownFrameHandler didn't process the frame, it is our responsibility to skip it.
-		}
-		l, err := quicvarint.Read(qr)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, io.ErrUnexpectedEOF
+			l, err = quicvarint.Read(p.qr)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return nil, err
 			}
-			return nil, err
 		}
 
 		switch t {
@@ -94,7 +152,10 @@ func (p *frameParser) ParseNext() (frame, error) {
 		case 0x5: // PUSH_PROMISE
 			return &pushPromiseFrame{Length: l}, nil
 		case 0x7:
-			return parseGoAwayFrame(qr, l)
+			if p.qr == nil {
+				p.qr = quicvarint.NewReader(p.r)
+			}
+			return parseGoAwayFrame(p.qr, l)
 		case 0xd: // MAX_PUSH_ID
 			return &maxPushIDFrame{Length: l}, nil
 		case 0x2, 0x6, 0x8, 0x9:
@@ -105,7 +166,11 @@ func (p *frameParser) ParseNext() (frame, error) {
 			return &unknownFrame{Type: FrameType(t), Length: l}, nil
 		}
 		// skip over unknown frames
-		if _, err := io.CopyN(io.Discard, qr, int64(l)); err != nil {
+		skipR := p.r
+		if p.qr != nil {
+			skipR = p.qr
+		}
+		if _, err := io.CopyN(io.Discard, skipR, int64(l)); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, io.ErrUnexpectedEOF
 			}

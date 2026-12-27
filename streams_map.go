@@ -79,6 +79,14 @@ const (
 	resetStateRejected
 )
 
+type streamMapSet struct {
+	outgoingBidiStreams *outgoingStreamsMap[streamI]
+	outgoingUniStreams  *outgoingStreamsMap[sendStreamI]
+	incomingBidiStreams *incomingStreamsMap[streamI]
+	incomingUniStreams  *incomingStreamsMap[receiveStreamI]
+	reset               bool
+}
+
 type streamsMap struct {
 	ctx         context.Context // not used for cancellations, but carries the values associated with the connection
 	perspective protocol.Perspective
@@ -90,17 +98,15 @@ type streamsMap struct {
 	queueControlFrame func(wire.Frame)
 	newFlowController func(protocol.StreamID) flowcontrol.StreamFlowController
 
+	// mutex only serializes ResetFor0RTT and UseResetMaps when publishing a new
+	// CoW streamMapSet; all hot paths load maps lock-free.
 	mutex sync.Mutex
 	// resetMu serializes ResetFor0RTT against gen-0 resetGuardSender callbacks
 	// while resetState == resetStateMayReset.
-	resetMu             sync.RWMutex
-	resetState          atomic.Uint32
-	outgoingBidiStreams *outgoingStreamsMap[streamI]
-	outgoingUniStreams  *outgoingStreamsMap[sendStreamI]
-	incomingBidiStreams *incomingStreamsMap[streamI]
-	incomingUniStreams  *incomingStreamsMap[receiveStreamI]
-	capabilityCallback  func(n int64)
-	reset               bool
+	resetMu            sync.RWMutex
+	resetState         atomic.Uint32
+	maps               atomic.Pointer[streamMapSet]
+	capabilityCallback func(n int64)
 }
 
 // resetGuardSender guards client gen-0 streams created before handshake
@@ -212,7 +218,7 @@ func newStreamsMap(
 	if perspective == protocol.PerspectiveServer {
 		m.resetState.Store(resetStateSettled)
 	}
-	m.initMaps()
+	m.initMaps(false)
 	return m
 }
 
@@ -220,145 +226,122 @@ func (m *streamsMap) setHandshakeComplete() {
 	m.resetState.CompareAndSwap(resetStateMayReset, resetStateSettled)
 }
 
-func (m *streamsMap) initMaps() {
+func (m *streamsMap) initMaps(reset bool) {
 	sender := m.sender
 	if m.resetState.Load() == resetStateMayReset {
 		sender = resetGuardSender{streamSender: m.sender, sm: m}
 	}
-	m.outgoingBidiStreams = newOutgoingStreamsMap(
-		protocol.StreamTypeBidi,
-		func(num protocol.StreamNum) streamI {
-			id := num.StreamID(protocol.StreamTypeBidi, m.perspective)
-			return newStream(m.ctx, id, sender, m.newFlowController(id))
-		},
-		m.queueControlFrame,
-		m.capabilityCallback,
-	)
-	m.incomingBidiStreams = newIncomingStreamsMap(
-		protocol.StreamTypeBidi,
-		func(num protocol.StreamNum) streamI {
-			id := num.StreamID(protocol.StreamTypeBidi, m.perspective.Opposite())
-			return newStream(m.ctx, id, sender, m.newFlowController(id))
-		},
-		m.maxIncomingBidiStreams,
-		m.queueControlFrame,
-	)
-	m.outgoingUniStreams = newOutgoingStreamsMap(
-		protocol.StreamTypeUni,
-		func(num protocol.StreamNum) sendStreamI {
-			id := num.StreamID(protocol.StreamTypeUni, m.perspective)
-			return newSendStream(m.ctx, id, sender, m.newFlowController(id))
-		},
-		m.queueControlFrame,
-		nil,
-	)
-	m.incomingUniStreams = newIncomingStreamsMap(
-		protocol.StreamTypeUni,
-		func(num protocol.StreamNum) receiveStreamI {
-			id := num.StreamID(protocol.StreamTypeUni, m.perspective.Opposite())
-			return newReceiveStream(id, sender, m.newFlowController(id))
-		},
-		m.maxIncomingUniStreams,
-		m.queueControlFrame,
-	)
+	ms := &streamMapSet{
+		outgoingBidiStreams: newOutgoingStreamsMap(
+			protocol.StreamTypeBidi,
+			func(num protocol.StreamNum) streamI {
+				id := num.StreamID(protocol.StreamTypeBidi, m.perspective)
+				return newStream(m.ctx, id, sender, m.newFlowController(id))
+			},
+			m.queueControlFrame,
+			m.capabilityCallback,
+		),
+		incomingBidiStreams: newIncomingStreamsMap(
+			protocol.StreamTypeBidi,
+			func(num protocol.StreamNum) streamI {
+				id := num.StreamID(protocol.StreamTypeBidi, m.perspective.Opposite())
+				return newStream(m.ctx, id, sender, m.newFlowController(id))
+			},
+			m.maxIncomingBidiStreams,
+			m.queueControlFrame,
+		),
+		outgoingUniStreams: newOutgoingStreamsMap(
+			protocol.StreamTypeUni,
+			func(num protocol.StreamNum) sendStreamI {
+				id := num.StreamID(protocol.StreamTypeUni, m.perspective)
+				return newSendStream(m.ctx, id, sender, m.newFlowController(id))
+			},
+			m.queueControlFrame,
+			nil,
+		),
+		incomingUniStreams: newIncomingStreamsMap(
+			protocol.StreamTypeUni,
+			func(num protocol.StreamNum) receiveStreamI {
+				id := num.StreamID(protocol.StreamTypeUni, m.perspective.Opposite())
+				return newReceiveStream(id, sender, m.newFlowController(id))
+			},
+			m.maxIncomingUniStreams,
+			m.queueControlFrame,
+		),
+		reset: reset,
+	}
+	m.maps.Store(ms)
 }
 
 func (m *streamsMap) OpenStream() (Stream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.outgoingBidiStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.OpenStream()
+	str, err := ms.outgoingBidiStreams.OpenStream()
 	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective)
 }
 
 func (m *streamsMap) OpenStreamSync(ctx context.Context) (Stream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.outgoingBidiStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.OpenStreamSync(ctx)
+	str, err := ms.outgoingBidiStreams.OpenStreamSync(ctx)
 	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective)
 }
 
 func (m *streamsMap) OpenUniStream() (SendStream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.outgoingUniStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.OpenStream()
+	str, err := ms.outgoingUniStreams.OpenStream()
 	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
 }
 
 func (m *streamsMap) OpenUniStreamSync(ctx context.Context) (SendStream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.outgoingUniStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.OpenStreamSync(ctx)
+	str, err := ms.outgoingUniStreams.OpenStreamSync(ctx)
 	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
 }
 
 func (m *streamsMap) AcceptStream(ctx context.Context) (Stream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.incomingBidiStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.AcceptStream(ctx)
+	str, err := ms.incomingBidiStreams.AcceptStream(ctx)
 	return str, convertStreamError(err, protocol.StreamTypeBidi, m.perspective.Opposite())
 }
 
 func (m *streamsMap) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
-	m.mutex.Lock()
-	reset := m.reset
-	mm := m.incomingUniStreams
-	m.mutex.Unlock()
-	if reset {
+	ms := m.maps.Load()
+	if ms.reset {
 		return nil, Err0RTTRejected
 	}
-	str, err := mm.AcceptStream(ctx)
+	str, err := ms.incomingUniStreams.AcceptStream(ctx)
 	return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective.Opposite())
 }
 
 func (m *streamsMap) DeleteStream(id protocol.StreamID) error {
 	num := id.StreamNum()
-	m.mutex.Lock()
+	ms := m.maps.Load()
 	switch id.Type() {
 	case protocol.StreamTypeUni:
 		if id.InitiatedBy() == m.perspective {
-			mm := m.outgoingUniStreams
-			m.mutex.Unlock()
-			return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeUni, m.perspective)
+			return convertStreamError(ms.outgoingUniStreams.DeleteStream(num), protocol.StreamTypeUni, m.perspective)
 		}
-		mm := m.incomingUniStreams
-		m.mutex.Unlock()
-		return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeUni, m.perspective.Opposite())
+		return convertStreamError(ms.incomingUniStreams.DeleteStream(num), protocol.StreamTypeUni, m.perspective.Opposite())
 	case protocol.StreamTypeBidi:
 		if id.InitiatedBy() == m.perspective {
-			mm := m.outgoingBidiStreams
-			m.mutex.Unlock()
-			return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeBidi, m.perspective)
+			return convertStreamError(ms.outgoingBidiStreams.DeleteStream(num), protocol.StreamTypeBidi, m.perspective)
 		}
-		mm := m.incomingBidiStreams
-		m.mutex.Unlock()
-		return convertStreamError(mm.DeleteStream(num), protocol.StreamTypeBidi, m.perspective.Opposite())
+		return convertStreamError(ms.incomingBidiStreams.DeleteStream(num), protocol.StreamTypeBidi, m.perspective.Opposite())
 	}
-	m.mutex.Unlock()
 	panic("")
 }
 
@@ -379,21 +362,22 @@ func (m *streamsMap) GetOrOpenReceiveStream(id protocol.StreamID) (receiveStream
 
 func (m *streamsMap) getOrOpenReceiveStream(id protocol.StreamID) (receiveStreamI, error) {
 	num := id.StreamNum()
+	ms := m.maps.Load()
 	switch id.Type() {
 	case protocol.StreamTypeUni:
 		if id.InitiatedBy() == m.perspective {
 			// an outgoing unidirectional stream is a send stream, not a receive stream
 			return nil, fmt.Errorf("peer attempted to open receive stream %d", id)
 		}
-		str, err := m.incomingUniStreams.GetOrOpenStream(num)
+		str, err := ms.incomingUniStreams.GetOrOpenStream(num)
 		return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective.Opposite())
 	case protocol.StreamTypeBidi:
 		var str receiveStreamI
 		var err error
 		if id.InitiatedBy() == m.perspective {
-			str, err = m.outgoingBidiStreams.GetStream(num)
+			str, err = ms.outgoingBidiStreams.GetStream(num)
 		} else {
-			str, err = m.incomingBidiStreams.GetOrOpenStream(num)
+			str, err = ms.incomingBidiStreams.GetOrOpenStream(num)
 		}
 		return str, convertStreamError(err, protocol.StreamTypeBidi, id.InitiatedBy())
 	}
@@ -417,10 +401,11 @@ func (m *streamsMap) GetOrOpenSendStream(id protocol.StreamID) (sendStreamI, err
 
 func (m *streamsMap) getOrOpenSendStream(id protocol.StreamID) (sendStreamI, error) {
 	num := id.StreamNum()
+	ms := m.maps.Load()
 	switch id.Type() {
 	case protocol.StreamTypeUni:
 		if id.InitiatedBy() == m.perspective {
-			str, err := m.outgoingUniStreams.GetStream(num)
+			str, err := ms.outgoingUniStreams.GetStream(num)
 			return str, convertStreamError(err, protocol.StreamTypeUni, m.perspective)
 		}
 		// an incoming unidirectional stream is a receive stream, not a send stream
@@ -429,9 +414,9 @@ func (m *streamsMap) getOrOpenSendStream(id protocol.StreamID) (sendStreamI, err
 		var str sendStreamI
 		var err error
 		if id.InitiatedBy() == m.perspective {
-			str, err = m.outgoingBidiStreams.GetStream(num)
+			str, err = ms.outgoingBidiStreams.GetStream(num)
 		} else {
-			str, err = m.incomingBidiStreams.GetOrOpenStream(num)
+			str, err = ms.incomingBidiStreams.GetOrOpenStream(num)
 		}
 		return str, convertStreamError(err, protocol.StreamTypeBidi, id.InitiatedBy())
 	}
@@ -439,26 +424,29 @@ func (m *streamsMap) getOrOpenSendStream(id protocol.StreamID) (sendStreamI, err
 }
 
 func (m *streamsMap) HandleMaxStreamsFrame(f *wire.MaxStreamsFrame) {
+	ms := m.maps.Load()
 	switch f.Type {
 	case protocol.StreamTypeUni:
-		m.outgoingUniStreams.SetMaxStream(f.MaxStreamNum)
+		ms.outgoingUniStreams.SetMaxStream(f.MaxStreamNum)
 	case protocol.StreamTypeBidi:
-		m.outgoingBidiStreams.SetMaxStream(f.MaxStreamNum)
+		ms.outgoingBidiStreams.SetMaxStream(f.MaxStreamNum)
 	}
 }
 
 func (m *streamsMap) UpdateLimits(p *wire.TransportParameters) {
-	m.outgoingBidiStreams.UpdateSendWindow(p.InitialMaxStreamDataBidiRemote)
-	m.outgoingBidiStreams.SetMaxStream(p.MaxBidiStreamNum)
-	m.outgoingUniStreams.UpdateSendWindow(p.InitialMaxStreamDataUni)
-	m.outgoingUniStreams.SetMaxStream(p.MaxUniStreamNum)
+	ms := m.maps.Load()
+	ms.outgoingBidiStreams.UpdateSendWindow(p.InitialMaxStreamDataBidiRemote)
+	ms.outgoingBidiStreams.SetMaxStream(p.MaxBidiStreamNum)
+	ms.outgoingUniStreams.UpdateSendWindow(p.InitialMaxStreamDataUni)
+	ms.outgoingUniStreams.SetMaxStream(p.MaxUniStreamNum)
 }
 
 func (m *streamsMap) CloseWithError(err error) {
-	m.outgoingBidiStreams.CloseWithError(err)
-	m.outgoingUniStreams.CloseWithError(err)
-	m.incomingBidiStreams.CloseWithError(err)
-	m.incomingUniStreams.CloseWithError(err)
+	ms := m.maps.Load()
+	ms.outgoingBidiStreams.CloseWithError(err)
+	ms.outgoingUniStreams.CloseWithError(err)
+	ms.incomingBidiStreams.CloseWithError(err)
+	ms.incomingUniStreams.CloseWithError(err)
 }
 
 // ResetFor0RTT resets is used when 0-RTT is rejected. In that case, the streams maps are
@@ -469,26 +457,27 @@ func (m *streamsMap) CloseWithError(err error) {
 func (m *streamsMap) ResetFor0RTT() {
 	m.resetMu.Lock()
 	m.mutex.Lock()
-	m.reset = true
 	m.resetState.Store(resetStateRejected)
-	oldOutBidi := m.outgoingBidiStreams
-	oldOutUni := m.outgoingUniStreams
-	oldInBidi := m.incomingBidiStreams
-	oldInUni := m.incomingUniStreams
-	m.initMaps()
+	old := m.maps.Load()
+	m.initMaps(true)
 	m.mutex.Unlock()
 	m.resetMu.Unlock()
 
 	// Close the superseded 0-RTT maps outside resetMu/m.mutex so we never nest
 	// stream locks under resetMu (inverting stream.mutex -> resetMu.RLock).
-	oldOutBidi.CloseWithError(Err0RTTRejected)
-	oldOutUni.CloseWithError(Err0RTTRejected)
-	oldInBidi.CloseWithError(Err0RTTRejected)
-	oldInUni.CloseWithError(Err0RTTRejected)
+	old.outgoingBidiStreams.CloseWithError(Err0RTTRejected)
+	old.outgoingUniStreams.CloseWithError(Err0RTTRejected)
+	old.incomingBidiStreams.CloseWithError(Err0RTTRejected)
+	old.incomingUniStreams.CloseWithError(Err0RTTRejected)
 }
 
 func (m *streamsMap) UseResetMaps() {
 	m.mutex.Lock()
-	m.reset = false
+	old := m.maps.Load()
+	if old.reset {
+		next := *old
+		next.reset = false
+		m.maps.Store(&next)
+	}
 	m.mutex.Unlock()
 }

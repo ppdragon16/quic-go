@@ -28,6 +28,7 @@ type datagrammer struct {
 	queue   ringbuffer.RingBuffer[[]byte]
 
 	mx         sync.Mutex
+	waiters    atomic.Int32
 	closed     bool
 	sendErr    atomic.Pointer[error]
 	receiveErr error
@@ -46,12 +47,18 @@ func newDatagrammer(sendDatagram func([]byte) error, release ...func([]byte)) *d
 
 func (d *datagrammer) SetReceiveError(err error) {
 	d.mx.Lock()
-	defer d.mx.Unlock()
-
 	if d.receiveErr == nil {
 		d.receiveErr = err
 	}
-	d.signalHasDataLocked()
+	ch := d.hasData
+	notify := ch != nil && d.waiters.Load() > 0
+	d.mx.Unlock()
+	if notify {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (d *datagrammer) SetSendError(err error) {
@@ -100,34 +107,32 @@ func (d *datagrammer) releaseQueued() {
 	}
 }
 
-func (d *datagrammer) signalHasDataLocked() {
-	if d.hasData == nil {
-		return
-	}
-	select {
-	case d.hasData <- struct{}{}:
-	default:
-	}
-}
-
 // enqueue stores data for Receive. The caller hands over ownership of the
 // buffer; enqueue reports whether it was accepted, and a rejected datagram
 // must be released by the caller.
 func (d *datagrammer) enqueue(data []byte) bool {
 	d.mx.Lock()
-	defer d.mx.Unlock()
-
 	if d.closed || d.receiveErr != nil {
+		d.mx.Unlock()
 		return false
 	}
 	if d.queue.Cap() == 0 {
 		d.queue.Init(streamDatagramQueueLen)
 	}
 	if d.queue.Len() >= streamDatagramQueueLen {
+		d.mx.Unlock()
 		return false
 	}
 	d.queue.PushBack(data)
-	d.signalHasDataLocked()
+	ch := d.hasData
+	notify := ch != nil && d.waiters.Load() > 0
+	d.mx.Unlock()
+	if notify {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	return true
 }
 
@@ -147,12 +152,15 @@ start:
 		d.hasData = make(chan struct{}, 1)
 	}
 	ch := d.hasData
+	d.waiters.Add(1)
 	d.mx.Unlock()
 
 	select {
 	case <-ctx.Done():
+		d.waiters.Add(-1)
 		return nil, context.Cause(ctx)
 	case <-ch:
+		d.waiters.Add(-1)
 	}
 	goto start
 }

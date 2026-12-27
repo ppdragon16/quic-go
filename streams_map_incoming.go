@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/qerr"
@@ -26,6 +27,14 @@ type incomingStreamsMap[T incomingStream] struct {
 
 	streamType protocol.StreamType
 	streams    map[protocol.StreamNum]incomingStreamEntry[T]
+	deleteGen  atomic.Uint64
+	// Single-goroutine (connection run loop) direct-mapped lookup cache.
+	cacheGen    uint64
+	lookupCache [8]struct {
+		num    protocol.StreamNum
+		stream T
+		valid  bool
+	}
 
 	nextStreamToAccept protocol.StreamNum // the next stream that will be returned by AcceptStream()
 	nextStreamToOpen   protocol.StreamNum // the highest stream that the peer opened
@@ -104,6 +113,12 @@ func (m *incomingStreamsMap[T]) AcceptStream(ctx context.Context) (T, error) {
 }
 
 func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, error) {
+	gen := m.deleteGen.Load()
+	if gen == m.cacheGen {
+		if slot := &m.lookupCache[num&7]; slot.valid && slot.num == num {
+			return slot.stream, nil
+		}
+	}
 	m.mutex.RLock()
 	if num > m.maxStream {
 		m.mutex.RUnlock()
@@ -119,10 +134,30 @@ func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, erro
 	if num < m.nextStreamToOpen {
 		var s T
 		// If the stream was already queued for deletion, and is just waiting to be accepted, don't return it.
-		if entry, ok := m.streams[num]; ok && !entry.shouldDelete {
+		entry, ok := m.streams[num]
+		cacheable := ok && !entry.shouldDelete
+		if cacheable {
 			s = entry.stream
 		}
+		genAtLookup := m.deleteGen.Load()
 		m.mutex.RUnlock()
+		if cacheable {
+			if genAtLookup == m.cacheGen {
+				m.lookupCache[num&7] = struct {
+					num    protocol.StreamNum
+					stream T
+					valid  bool
+				}{num: num, stream: s, valid: true}
+			} else if m.deleteGen.Load() == genAtLookup {
+				clear(m.lookupCache[:])
+				m.cacheGen = genAtLookup
+				m.lookupCache[num&7] = struct {
+					num    protocol.StreamNum
+					stream T
+					valid  bool
+				}{num: num, stream: s, valid: true}
+			}
+		}
 		return s, nil
 	}
 	m.mutex.RUnlock()
@@ -135,8 +170,12 @@ func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, erro
 	// no need to check the two error conditions from above again
 	// * maxStream can only increase, so if the id was valid before, it definitely is valid now
 	// * highestStream is only modified by this function
+	opened := false
 	for newNum := m.nextStreamToOpen; newNum <= num; newNum++ {
 		m.streams[newNum] = incomingStreamEntry[T]{stream: m.newStream(newNum)}
+		opened = true
+	}
+	if opened {
 		select {
 		case m.newStreamChan <- struct{}{}:
 		default:
@@ -144,7 +183,23 @@ func (m *incomingStreamsMap[T]) GetOrOpenStream(num protocol.StreamNum) (T, erro
 	}
 	m.nextStreamToOpen = num + 1
 	entry := m.streams[num]
+	genAtLookup := m.deleteGen.Load()
 	m.mutex.Unlock()
+	if genAtLookup == m.cacheGen {
+		m.lookupCache[num&7] = struct {
+			num    protocol.StreamNum
+			stream T
+			valid  bool
+		}{num: num, stream: entry.stream, valid: true}
+	} else if m.deleteGen.Load() == genAtLookup {
+		clear(m.lookupCache[:])
+		m.cacheGen = genAtLookup
+		m.lookupCache[num&7] = struct {
+			num    protocol.StreamNum
+			stream T
+			valid  bool
+		}{num: num, stream: entry.stream, valid: true}
+	}
 	return entry.stream, nil
 }
 
@@ -156,7 +211,8 @@ func (m *incomingStreamsMap[T]) DeleteStream(num protocol.StreamNum) error {
 }
 
 func (m *incomingStreamsMap[T]) deleteStream(num protocol.StreamNum) error {
-	if _, ok := m.streams[num]; !ok {
+	entry, ok := m.streams[num]
+	if !ok {
 		return streamError{
 			message: "tried to delete unknown incoming stream %d",
 			nums:    []protocol.StreamNum{num},
@@ -164,10 +220,9 @@ func (m *incomingStreamsMap[T]) deleteStream(num protocol.StreamNum) error {
 	}
 
 	// Don't delete this stream yet, if it was not yet accepted.
-	// Just save it to streamsToDelete map, to make sure it is deleted as soon as it gets accepted.
+	// Just mark it shouldDelete so it is deleted as soon as it gets accepted.
 	if num >= m.nextStreamToAccept {
-		entry, ok := m.streams[num]
-		if ok && entry.shouldDelete {
+		if entry.shouldDelete {
 			return streamError{
 				message: "tried to delete incoming stream %d multiple times",
 				nums:    []protocol.StreamNum{num},
@@ -175,10 +230,12 @@ func (m *incomingStreamsMap[T]) deleteStream(num protocol.StreamNum) error {
 		}
 		entry.shouldDelete = true
 		m.streams[num] = entry // can't assign to struct in map, so we need to reassign
+		m.deleteGen.Add(1)
 		return nil
 	}
 
 	delete(m.streams, num)
+	m.deleteGen.Add(1)
 	// queue a MAX_STREAM_ID frame, giving the peer the option to open a new stream
 	if m.maxNumStreams > uint64(len(m.streams)) {
 		maxStream := m.nextStreamToOpen + protocol.StreamNum(m.maxNumStreams-uint64(len(m.streams))) - 1
@@ -201,6 +258,7 @@ func (m *incomingStreamsMap[T]) CloseWithError(err error) {
 		return
 	}
 	m.closeErr = err
+	m.deleteGen.Add(1)
 	for _, entry := range m.streams {
 		entry.stream.closeForShutdown(err)
 	}
