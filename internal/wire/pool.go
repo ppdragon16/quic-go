@@ -9,8 +9,9 @@ import (
 // frame: a received or sent frame is short-lived and handed straight back, so
 // recycling them removes the per-frame allocation from both hot paths.
 var (
-	streamFramePool   = utils.NewPool(func() *StreamFrame { return &StreamFrame{} }, framePoolMax)
-	datagramFramePool = utils.NewPool(func() *DatagramFrame { return &DatagramFrame{} }, framePoolMax)
+	streamFramePool        = utils.NewPool(func() *StreamFrame { return &StreamFrame{} }, framePoolMax)
+	datagramFramePool      = utils.NewPool(func() *DatagramFrame { return &DatagramFrame{} }, framePoolMax)
+	maxStreamDataFramePool = utils.NewPool(func() *MaxStreamDataFrame { return &MaxStreamDataFrame{} }, framePoolMax)
 )
 
 // framePoolMax bounds how many frames each pool retains. Frames are tens of
@@ -84,9 +85,23 @@ func PutStreamFrames(fs []*StreamFrame) {
 	streamFramePool.PutBatch(fs)
 }
 
+// GetMaxStreamDataFrame returns a *MaxStreamDataFrame from the shared pool.
+func GetMaxStreamDataFrame() *MaxStreamDataFrame {
+	return maxStreamDataFramePool.Get()
+}
+
+// PutMaxStreamDataFrame returns f to maxStreamDataFramePool for reuse.
+func PutMaxStreamDataFrame(f *MaxStreamDataFrame) {
+	if f == nil {
+		return
+	}
+	maxStreamDataFramePool.Put(f)
+}
+
 // TrimPools releases idle entries retained by the wire frame pools since the
 // previous TrimPools call while keeping a warm floor.
 func TrimPools() {
 	streamFramePool.Trim()
 	datagramFramePool.Trim()
+	maxStreamDataFramePool.Trim()
 }

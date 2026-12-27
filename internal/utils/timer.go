@@ -69,3 +69,24 @@ func (t *Timer) Stop() {
 	t.read = true            // prevent Reset from attempting to drain an empty channel
 	t.deadline = time.Time{} // prevent Reset from short-circuiting on a stopped timer
 }
+
+var timerPool = NewPool(NewTimer, 256)
+
+// GetTimer returns a stopped *Timer from the shared pool (or allocates one).
+func GetTimer() *Timer {
+	return timerPool.Get()
+}
+
+// PutTimer stops t and returns it to the shared pool for reuse.
+func PutTimer(t *Timer) {
+	if t == nil {
+		return
+	}
+	t.Stop()
+	timerPool.Put(t)
+}
+
+// TrimTimerPool drops idle timers retained beyond the warm floor.
+func TrimTimerPool() {
+	timerPool.Trim()
+}

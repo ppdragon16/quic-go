@@ -190,16 +190,26 @@ func (s *receiveStream) isNewlyCompleted() bool {
 	return false
 }
 
+func (s *receiveStream) releaseDeadlineTimerLocked() {
+	if s.deadlineTimer != nil {
+		utils.PutTimer(s.deadlineTimer)
+		s.deadlineTimer = nil
+	}
+}
+
 func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, _ int, _ error) {
 	if s.currentFrameIsLast && s.currentFrame == nil {
 		s.errorRead = true
+		s.releaseDeadlineTimerLocked()
 		return false, false, 0, io.EOF
 	}
 	if s.cancelledRemotely || s.cancelledLocally {
 		s.errorRead = true
+		s.releaseDeadlineTimerLocked()
 		return false, false, 0, s.cancelErr
 	}
 	if s.closeForShutdownErr != nil {
+		s.releaseDeadlineTimerLocked()
 		return false, false, 0, s.closeForShutdownErr
 	}
 
@@ -222,6 +232,7 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			}
 			if s.cancelledRemotely || s.cancelledLocally {
 				s.errorRead = true
+				s.releaseDeadlineTimerLocked()
 				return false, false, 0, s.cancelErr
 			}
 
@@ -237,7 +248,7 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 
 			if !deadline.IsZero() {
 				if s.deadlineTimer == nil {
-					s.deadlineTimer = utils.NewTimer()
+					s.deadlineTimer = utils.GetTimer()
 				}
 				s.deadlineTimer.Reset(deadline)
 			}
@@ -283,6 +294,9 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 	}
 
 done:
+	if s.errorRead || s.cancelledRemotely || s.cancelledLocally || s.closeForShutdownErr != nil {
+		s.releaseDeadlineTimerLocked()
+	}
 	// Hoist flow-control accounting out of the per-frame loop so a multi-frame
 	// Read updates stream + connection flow controllers once instead of once
 	// per frame. When a RESET_STREAM was received, the flow controller was
@@ -458,11 +472,11 @@ func (s *receiveStream) getControlFrame(now time.Time) (_ ackhandler.Frame, ok, 
 	if offset == 0 {
 		return ackhandler.Frame{}, false, false
 	}
+	msd := wire.GetMaxStreamDataFrame()
+	msd.StreamID = s.streamID
+	msd.MaximumStreamData = offset
 	return ackhandler.Frame{
-		Frame: &wire.MaxStreamDataFrame{
-			StreamID:          s.streamID,
-			MaximumStreamData: offset,
-		},
+		Frame: msd,
 	}, true, false
 }
 

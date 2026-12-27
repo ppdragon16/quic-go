@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,15 @@ func (s *sendStream) Write(p []byte) (int, error) {
 	return n, err
 }
 
+var errCloseCanceledStream = errors.New("close called for canceled stream")
+
+func (s *sendStream) releaseDeadlineTimerLocked() {
+	if s.deadlineTimer != nil {
+		utils.PutTimer(s.deadlineTimer)
+		s.deadlineTimer = nil
+	}
+}
+
 func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error) {
 	s.mutex.Lock()
 
@@ -185,10 +195,12 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		}
 		completed := s.isNewlyCompleted()
 		err := s.finalError
+		s.releaseDeadlineTimerLocked()
 		s.mutex.Unlock()
 		return completed, 0, err
 	}
 	if s.finishedWriting {
+		s.releaseDeadlineTimerLocked()
 		s.mutex.Unlock()
 		return false, 0, fmt.Errorf("write on closed stream %d", s.streamID)
 	}
@@ -254,7 +266,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 			}
 			if !deadline.IsZero() {
 				if s.deadlineTimer == nil {
-					s.deadlineTimer = utils.NewTimer()
+					s.deadlineTimer = utils.GetTimer()
 				}
 				s.deadlineTimer.Reset(deadline)
 			}
@@ -294,6 +306,7 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 		}
 		completed := s.isNewlyCompleted()
 		err := s.finalError
+		s.releaseDeadlineTimerLocked()
 		s.mutex.Unlock()
 		return completed, bytesWritten, err
 	}
@@ -544,7 +557,7 @@ func (s *sendStream) Close() error {
 		s.sender.onStreamCompleted(s.streamID)
 	}
 	if cancelled {
-		return fmt.Errorf("close called for canceled stream %d", s.streamID)
+		return errCloseCanceledStream
 	}
 	s.sender.onHasStreamData(s.streamID, s) // need to send the FIN, must be called without holding the mutex
 

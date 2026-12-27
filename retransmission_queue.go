@@ -213,7 +213,11 @@ func (q *retransmissionQueueHandshakeAckHandler) OnLost(f wire.Frame) {
 
 type retransmissionQueueAppDataAckHandler retransmissionQueue
 
-func (q *retransmissionQueueAppDataAckHandler) OnAcked(wire.Frame) {}
+func (q *retransmissionQueueAppDataAckHandler) OnAcked(f wire.Frame) {
+	if msd, ok := f.(*wire.MaxStreamDataFrame); ok {
+		wire.PutMaxStreamDataFrame(msd)
+	}
+}
 func (q *retransmissionQueueAppDataAckHandler) OnLost(f wire.Frame) {
 	(*retransmissionQueue)(q).addAppData(f)
 }
