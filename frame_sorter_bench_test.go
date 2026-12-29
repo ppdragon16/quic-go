@@ -16,16 +16,6 @@ type sorterBench interface {
 	HasMoreData() bool
 }
 
-type sorterV1Adapter struct{ *frameSorter }
-
-func (a sorterV1Adapter) Push(data []byte, offset protocol.ByteCount) error {
-	return a.frameSorter.Push(data, offset, nil)
-}
-func (a sorterV1Adapter) Pop() (protocol.ByteCount, []byte) {
-	off, d, _ := a.frameSorter.Pop()
-	return off, d
-}
-
 type sorterV2Adapter struct{ *frameSorter2 }
 
 func (a sorterV2Adapter) Push(data []byte, offset protocol.ByteCount) error {
@@ -37,7 +27,6 @@ func (a sorterV2Adapter) Pop() (protocol.ByteCount, []byte) {
 }
 
 var sorterFactories = map[string]func() sorterBench{
-	"v1_map":   func() sorterBench { return sorterV1Adapter{newFrameSorter()} },
 	"v2_chunk": func() sorterBench { return sorterV2Adapter{newFrameSorter2()} },
 }
 

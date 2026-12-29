@@ -27,18 +27,6 @@ func TestStreamFrameDoublePutPanics(t *testing.T) {
 	require.Panics(t, func() { f.PutBack() }, "a double-put must panic instead of corrupting data")
 }
 
-// TestDatagramFrameDoublePutPanics guards the DATAGRAM frame pool the same way
-// as TestStreamFrameDoublePutPanics: PutDatagramFrame returns the frame's Data
-// buffer to the shared pool, so returning the same frame twice would hand one
-// buffer to two connections.
-func TestDatagramFrameDoublePutPanics(t *testing.T) {
-	f := wire.GetDatagramFrame()
-	f.Data = []byte("abcd")
-	wire.PutDatagramFrame(f)
-	require.Nil(t, f.Data, "PutDatagramFrame must clear Data so the pooled frame holds no stale buffer reference")
-	require.Panics(t, func() { wire.PutDatagramFrame(f) }, "a double-put must panic instead of corrupting data")
-}
-
 // TestReceiveStreamSinglePutOnReleasePaths exercises every receive-stream
 // release path that pairs two teardown steps (read-to-EOF, CancelRead,
 // RESET_STREAM, closeForShutdown). If any of them ever returns the same frame

@@ -40,26 +40,17 @@ func TestFramePoolSurvivesGC(t *testing.T) {
 
 func TestTrimPoolsReclaimsBurst(t *testing.T) {
 	sfs := make([]*StreamFrame, framePoolMax)
-	dfs := make([]*DatagramFrame, framePoolMax)
 	for i := range framePoolMax {
 		sfs[i] = &StreamFrame{}
-		dfs[i] = &DatagramFrame{}
 	}
 	streamFramePool.PutBatch(sfs)
-	datagramFramePool.PutBatch(dfs)
 
 	beforeSF := streamFramePool.Len()
-	beforeDF := datagramFramePool.Len()
 	TrimPools()
 	TrimPools()
 	if afterSF := streamFramePool.Len(); afterSF >= beforeSF {
 		t.Fatalf("expected streamFramePool to trim: before=%d after=%d", beforeSF, afterSF)
 	}
-	if afterDF := datagramFramePool.Len(); afterDF >= beforeDF {
-		t.Fatalf("expected datagramFramePool to trim: before=%d after=%d", beforeDF, afterDF)
-	}
 	sf := GetStreamFrame()
 	putStreamFrame(sf)
-	df := GetDatagramFrame()
-	PutDatagramFrame(df)
 }

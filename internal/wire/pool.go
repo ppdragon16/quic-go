@@ -10,7 +10,6 @@ import (
 // recycling them removes the per-frame allocation from both hot paths.
 var (
 	streamFramePool        = utils.NewPool(func() *StreamFrame { return &StreamFrame{} }, framePoolMax)
-	datagramFramePool      = utils.NewPool(func() *DatagramFrame { return &DatagramFrame{} }, framePoolMax)
 	maxStreamDataFramePool = utils.NewPool(func() *MaxStreamDataFrame { return &MaxStreamDataFrame{} }, framePoolMax)
 )
 
@@ -27,31 +26,6 @@ func GetStreamFrame() *StreamFrame {
 	f.Data = nil
 	f.putBack = false
 	return f
-}
-
-// GetDatagramFrame returns a DatagramFrame from the shared pool. The frame's
-// Data field is nil; use GetBuffer to allocate Data when needed.
-// Return the frame with PutDatagramFrame once it has been packed.
-func GetDatagramFrame() *DatagramFrame {
-	f := datagramFramePool.Get()
-	f.Data = nil
-	f.putBack = false
-	return f
-}
-
-// PutDatagramFrame returns a pooled DatagramFrame (and its Data buffer via
-// PutBuffer) to the pool.
-func PutDatagramFrame(f *DatagramFrame) {
-	if f.putBack {
-		panic("wire.DatagramFrame double-put: frame returned to the pool more than once")
-	}
-	f.putBack = true
-	if f.Data != nil {
-		quicpool.PutBuffer(f.Data)
-		f.Data = nil
-	}
-	f.DataLenPresent = false
-	datagramFramePool.Put(f)
 }
 
 func putStreamFrame(f *StreamFrame) {
@@ -102,6 +76,5 @@ func PutMaxStreamDataFrame(f *MaxStreamDataFrame) {
 // previous TrimPools call while keeping a warm floor.
 func TrimPools() {
 	streamFramePool.Trim()
-	datagramFramePool.Trim()
 	maxStreamDataFramePool.Trim()
 }

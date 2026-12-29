@@ -11,6 +11,8 @@ import (
 
 const frameChunkSize = 32
 
+var errDuplicateStreamData = errors.New("duplicate stream data")
+
 // seqBufCap is the maximum number of entries the fast-path ring can hold
 // before spilling to the chunk list. The ring grows toward this limit from
 // seqBufInitial as needed, so streams with only a few buffered frames don't
