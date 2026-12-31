@@ -58,11 +58,41 @@ func putPackets(ps []*packet) {
 	if len(ps) == 0 {
 		return
 	}
+	var framesBuf [32][]Frame
+	var streamFramesBuf [32][]StreamFrame
+	nFrames := 0
+	nStreamFrames := 0
 	for _, p := range ps {
-		PutFrames(p.Frames)
-		PutStreamFrames(p.StreamFrames)
-		p.Frames = nil
-		p.StreamFrames = nil
+		if f := p.Frames; f != nil {
+			if cap(f) >= frameSlicePoolMinCap && cap(f) <= frameSlicePoolMaxCap {
+				clear(f)
+				framesBuf[nFrames] = f[:0]
+				nFrames++
+				if nFrames == len(framesBuf) {
+					framesPool.PutBatch(framesBuf[:nFrames])
+					nFrames = 0
+				}
+			}
+			p.Frames = nil
+		}
+		if sf := p.StreamFrames; sf != nil {
+			if cap(sf) >= frameSlicePoolMinCap && cap(sf) <= frameSlicePoolMaxCap {
+				clear(sf)
+				streamFramesBuf[nStreamFrames] = sf[:0]
+				nStreamFrames++
+				if nStreamFrames == len(streamFramesBuf) {
+					streamFramesPool.PutBatch(streamFramesBuf[:nStreamFrames])
+					nStreamFrames = 0
+				}
+			}
+			p.StreamFrames = nil
+		}
+	}
+	if nFrames > 0 {
+		framesPool.PutBatch(framesBuf[:nFrames])
+	}
+	if nStreamFrames > 0 {
+		streamFramesPool.PutBatch(streamFramesBuf[:nStreamFrames])
 	}
 	packetPool.PutBatch(ps)
 }
