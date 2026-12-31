@@ -471,11 +471,12 @@ func (s *connection) preSetup() {
 		s.logger,
 	)
 	s.earlyConnReadyChan = make(chan struct{})
-	s.streamsMap = newStreamsMap(
+	s.streamsMap = newStreamsMapWithInit(
 		s.ctx,
 		s,
 		s.queueControlFrame,
 		s.newFlowController,
+		s.initFlowController,
 		uint64(s.config.MaxIncomingStreams),
 		uint64(s.config.MaxIncomingUniStreams),
 		s.perspective,
@@ -2629,7 +2630,7 @@ func (s *connection) OpenUniStreamSync(ctx context.Context) (SendStream, error) 
 	return s.streamsMap.OpenUniStreamSync(ctx)
 }
 
-func (s *connection) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowController {
+func (s *connection) initFlowController(fc *flowcontrol.StreamFlowControllerState, id protocol.StreamID) {
 	params := s.peerParams.Load()
 	initialSendWindow := params.InitialMaxStreamDataUni
 	if id.Type() == protocol.StreamTypeBidi {
@@ -2639,7 +2640,8 @@ func (s *connection) newFlowController(id protocol.StreamID) flowcontrol.StreamF
 			initialSendWindow = params.InitialMaxStreamDataBidiLocal
 		}
 	}
-	return flowcontrol.NewStreamFlowController(
+	flowcontrol.InitStreamFlowController(
+		fc,
 		id,
 		s.connFlowController,
 		protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -2648,6 +2650,12 @@ func (s *connection) newFlowController(id protocol.StreamID) flowcontrol.StreamF
 		s.rttStats,
 		s.logger,
 	)
+}
+
+func (s *connection) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowController {
+	var fc flowcontrol.StreamFlowControllerState
+	s.initFlowController(&fc, id)
+	return &fc
 }
 
 // scheduleSending signals that we have data for sending

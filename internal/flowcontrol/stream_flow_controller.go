@@ -19,10 +19,19 @@ type streamFlowController struct {
 	receivedFinalOffset bool
 }
 
-var _ StreamFlowController = &streamFlowController{}
+// StreamFlowControllerState is an embeddable concrete stream flow controller
+// so stream implementations can co-locate flow-control state inside a single
+// heap allocation. Call InitStreamFlowController before use.
+type StreamFlowControllerState struct {
+	streamFlowController
+}
 
-// NewStreamFlowController gets a new flow controller for a stream
-func NewStreamFlowController(
+var _ StreamFlowController = &streamFlowController{}
+var _ StreamFlowController = &StreamFlowControllerState{}
+
+// InitStreamFlowController initializes fc in place.
+func InitStreamFlowController(
+	fc *StreamFlowControllerState,
 	streamID protocol.StreamID,
 	cfc ConnectionFlowController,
 	receiveWindow protocol.ByteCount,
@@ -30,8 +39,8 @@ func NewStreamFlowController(
 	initialSendWindow protocol.ByteCount,
 	rttStats *utils.RTTStats,
 	logger utils.Logger,
-) StreamFlowController {
-	return &streamFlowController{
+) {
+	fc.streamFlowController = streamFlowController{
 		streamID:   streamID,
 		connection: cfc.(connectionFlowControllerI),
 		baseFlowController: baseFlowController{
@@ -43,6 +52,21 @@ func NewStreamFlowController(
 			logger:               logger,
 		},
 	}
+}
+
+// NewStreamFlowController gets a new flow controller for a stream
+func NewStreamFlowController(
+	streamID protocol.StreamID,
+	cfc ConnectionFlowController,
+	receiveWindow protocol.ByteCount,
+	maxReceiveWindow protocol.ByteCount,
+	initialSendWindow protocol.ByteCount,
+	rttStats *utils.RTTStats,
+	logger utils.Logger,
+) StreamFlowController {
+	var fc StreamFlowControllerState
+	InitStreamFlowController(&fc, streamID, cfc, receiveWindow, maxReceiveWindow, initialSendWindow, rttStats, logger)
+	return &fc.streamFlowController
 }
 
 // UpdateHighestReceived updates the highestReceived value, if the offset is higher.

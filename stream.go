@@ -133,10 +133,21 @@ func newStream(
 	sender streamSender,
 	flowController flowcontrol.StreamFlowController,
 ) *stream {
-	s := &stream{sender: sender}
+	s := &stream{}
+	initStream(s, ctx, streamID, sender, flowController)
+	return s
+}
+
+func initStream(
+	s *stream,
+	ctx context.Context,
+	streamID protocol.StreamID,
+	sender streamSender,
+	flowController flowcontrol.StreamFlowController,
+) {
+	s.sender = sender
 	initSendStream(&s.sendStream, ctx, streamID, (*bidiSendStreamSender)(s), flowController)
 	initReceiveStream(&s.receiveStream, streamID, (*bidiReceiveStreamSender)(s), flowController)
-	return s
 }
 
 // need to define StreamID() here, since both receiveStream and readStream have a StreamID()

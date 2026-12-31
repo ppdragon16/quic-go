@@ -94,9 +94,10 @@ type streamsMap struct {
 	maxIncomingBidiStreams uint64
 	maxIncomingUniStreams  uint64
 
-	sender            streamSender
-	queueControlFrame func(wire.Frame)
-	newFlowController func(protocol.StreamID) flowcontrol.StreamFlowController
+	sender             streamSender
+	queueControlFrame  func(wire.Frame)
+	newFlowController  func(protocol.StreamID) flowcontrol.StreamFlowController
+	initFlowController func(*flowcontrol.StreamFlowControllerState, protocol.StreamID)
 
 	// mutex only serializes ResetFor0RTT and UseResetMaps when publishing a new
 	// CoW streamMapSet; all hot paths load maps lock-free.
@@ -205,11 +206,36 @@ func newStreamsMap(
 	perspective protocol.Perspective,
 	capabilityCallback func(n int64),
 ) *streamsMap {
+	return newStreamsMapWithInit(
+		ctx,
+		sender,
+		queueControlFrame,
+		newFlowController,
+		nil,
+		maxIncomingBidiStreams,
+		maxIncomingUniStreams,
+		perspective,
+		capabilityCallback,
+	)
+}
+
+func newStreamsMapWithInit(
+	ctx context.Context,
+	sender streamSender,
+	queueControlFrame func(wire.Frame),
+	newFlowController func(protocol.StreamID) flowcontrol.StreamFlowController,
+	initFlowController func(*flowcontrol.StreamFlowControllerState, protocol.StreamID),
+	maxIncomingBidiStreams uint64,
+	maxIncomingUniStreams uint64,
+	perspective protocol.Perspective,
+	capabilityCallback func(n int64),
+) *streamsMap {
 	m := &streamsMap{
 		ctx:                    ctx,
 		perspective:            perspective,
 		queueControlFrame:      queueControlFrame,
 		newFlowController:      newFlowController,
+		initFlowController:     initFlowController,
 		maxIncomingBidiStreams: maxIncomingBidiStreams,
 		maxIncomingUniStreams:  maxIncomingUniStreams,
 		sender:                 sender,
@@ -236,6 +262,15 @@ func (m *streamsMap) initMaps(reset bool) {
 			protocol.StreamTypeBidi,
 			func(num protocol.StreamNum) streamI {
 				id := num.StreamID(protocol.StreamTypeBidi, m.perspective)
+				if m.initFlowController != nil {
+					s := &struct {
+						stream
+						fc flowcontrol.StreamFlowControllerState
+					}{}
+					m.initFlowController(&s.fc, id)
+					initStream(&s.stream, m.ctx, id, sender, &s.fc)
+					return &s.stream
+				}
 				return newStream(m.ctx, id, sender, m.newFlowController(id))
 			},
 			m.queueControlFrame,
@@ -245,6 +280,15 @@ func (m *streamsMap) initMaps(reset bool) {
 			protocol.StreamTypeBidi,
 			func(num protocol.StreamNum) streamI {
 				id := num.StreamID(protocol.StreamTypeBidi, m.perspective.Opposite())
+				if m.initFlowController != nil {
+					s := &struct {
+						stream
+						fc flowcontrol.StreamFlowControllerState
+					}{}
+					m.initFlowController(&s.fc, id)
+					initStream(&s.stream, m.ctx, id, sender, &s.fc)
+					return &s.stream
+				}
 				return newStream(m.ctx, id, sender, m.newFlowController(id))
 			},
 			m.maxIncomingBidiStreams,
@@ -254,6 +298,15 @@ func (m *streamsMap) initMaps(reset bool) {
 			protocol.StreamTypeUni,
 			func(num protocol.StreamNum) sendStreamI {
 				id := num.StreamID(protocol.StreamTypeUni, m.perspective)
+				if m.initFlowController != nil {
+					s := &struct {
+						sendStream
+						fc flowcontrol.StreamFlowControllerState
+					}{}
+					m.initFlowController(&s.fc, id)
+					initSendStream(&s.sendStream, m.ctx, id, sender, &s.fc)
+					return &s.sendStream
+				}
 				return newSendStream(m.ctx, id, sender, m.newFlowController(id))
 			},
 			m.queueControlFrame,
@@ -263,6 +316,15 @@ func (m *streamsMap) initMaps(reset bool) {
 			protocol.StreamTypeUni,
 			func(num protocol.StreamNum) receiveStreamI {
 				id := num.StreamID(protocol.StreamTypeUni, m.perspective.Opposite())
+				if m.initFlowController != nil {
+					s := &struct {
+						receiveStream
+						fc flowcontrol.StreamFlowControllerState
+					}{}
+					m.initFlowController(&s.fc, id)
+					initReceiveStream(&s.receiveStream, id, sender, &s.fc)
+					return &s.receiveStream
+				}
 				return newReceiveStream(id, sender, m.newFlowController(id))
 			},
 			m.maxIncomingUniStreams,
