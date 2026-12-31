@@ -107,3 +107,32 @@ func TestSendStreamLazyContext(t *testing.T) {
 		}
 	})
 }
+
+func TestFrameSorter2FastQueuePool(t *testing.T) {
+	payload := []byte("abcd")
+	// Warm pools through 4 -> 8 -> 16.
+	for range 2 {
+		var fs frameSorter2
+		for i := range 10 {
+			if err := fs.Push(payload, protocol.ByteCount(i*len(payload)), nil); err != nil {
+				t.Fatalf("Push: %v", err)
+			}
+		}
+		fs.Release()
+		if fs.queue.buf != nil {
+			t.Fatal("expected queue.buf nil after Release")
+		}
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		var fs frameSorter2
+		for i := range 10 {
+			if err := fs.Push(payload, protocol.ByteCount(i*len(payload)), nil); err != nil {
+				t.Fatalf("Push: %v", err)
+			}
+		}
+		fs.Release()
+	})
+	if allocs != 0 {
+		t.Fatalf("allocs = %.1f, want 0", allocs)
+	}
+}

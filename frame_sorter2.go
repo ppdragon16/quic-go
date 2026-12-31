@@ -176,13 +176,63 @@ func (q *fastQueue) push(data []byte, offset protocol.ByteCount, pooledBuf []byt
 	q.end = offset + protocol.ByteCount(len(data))
 }
 
+var fastQueuePools = [6]sync.Pool{
+	{New: func() any { return new([4]frameEntry) }},
+	{New: func() any { return new([8]frameEntry) }},
+	{New: func() any { return new([16]frameEntry) }},
+	{New: func() any { return new([32]frameEntry) }},
+	{New: func() any { return new([64]frameEntry) }},
+	{New: func() any { return new([128]frameEntry) }},
+}
+
+func getFastQueueBuf(n int) []frameEntry {
+	switch n {
+	case 4:
+		return fastQueuePools[0].Get().(*[4]frameEntry)[:]
+	case 8:
+		return fastQueuePools[1].Get().(*[8]frameEntry)[:]
+	case 16:
+		return fastQueuePools[2].Get().(*[16]frameEntry)[:]
+	case 32:
+		return fastQueuePools[3].Get().(*[32]frameEntry)[:]
+	case 64:
+		return fastQueuePools[4].Get().(*[64]frameEntry)[:]
+	case 128:
+		return fastQueuePools[5].Get().(*[128]frameEntry)[:]
+	default:
+		return make([]frameEntry, n)
+	}
+}
+
+func putFastQueueBuf(buf []frameEntry) {
+	switch len(buf) {
+	case 4:
+		fastQueuePools[0].Put((*[4]frameEntry)(buf))
+	case 8:
+		fastQueuePools[1].Put((*[8]frameEntry)(buf))
+	case 16:
+		fastQueuePools[2].Put((*[16]frameEntry)(buf))
+	case 32:
+		fastQueuePools[3].Put((*[32]frameEntry)(buf))
+	case 64:
+		fastQueuePools[4].Put((*[64]frameEntry)(buf))
+	case 128:
+		fastQueuePools[5].Put((*[128]frameEntry)(buf))
+	}
+}
+
 // grow doubles the ring capacity (from seqBufInitial up to seqBufCap),
 // linearizing the wrapped entries so write becomes 0.
 func (q *fastQueue) grow() {
-	newBuf := make([]frameEntry, min(max(cap(q.buf)*2, seqBufInitial), seqBufCap))
-	mask := cap(q.buf) - 1
+	oldBuf := q.buf
+	newBuf := getFastQueueBuf(min(max(cap(oldBuf)*2, seqBufInitial), seqBufCap))
+	mask := cap(oldBuf) - 1
 	for i := 0; i < q.len; i++ {
-		newBuf[i] = q.buf[(q.write+i)&mask]
+		newBuf[i] = oldBuf[(q.write+i)&mask]
+	}
+	if oldBuf != nil {
+		clear(oldBuf)
+		putFastQueueBuf(oldBuf)
 	}
 	q.buf = newBuf
 	q.write = 0
@@ -714,7 +764,10 @@ func (s *frameSorter2) Release() {
 			quicpool.PutBuffer(e.pooledBuf)
 		}
 	})
-	s.queue.buf = nil
+	if s.queue.buf != nil {
+		putFastQueueBuf(s.queue.buf)
+		s.queue.buf = nil
+	}
 	for c := s.head; c != nil; {
 		next := c.next
 		for i := 0; i < c.len; i++ {
