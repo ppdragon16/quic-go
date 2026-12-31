@@ -86,7 +86,6 @@ func initReceiveStream(
 	s.sender = sender
 	s.flowController = flowController
 	s.frameQueue = frameSorter2{gapCount: 1}
-	s.readChan = make(chan struct{}, 1)
 	s.finalOffset = protocol.MaxByteCount
 }
 
@@ -253,6 +252,9 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 				s.deadlineTimer.Reset(deadline)
 			}
 
+			if s.readChan == nil {
+				s.readChan = make(chan struct{}, 1)
+			}
 			s.readWaiting.Store(true)
 			s.mutex.Unlock()
 			if deadline.IsZero() {

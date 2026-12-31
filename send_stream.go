@@ -44,6 +44,7 @@ type sendStream struct {
 	retransmissionQueue  []*wire.StreamFrame
 	retransHead          int
 
+	parentCtx context.Context
 	ctx       context.Context
 	ctxCancel context.CancelCauseFunc
 
@@ -68,8 +69,9 @@ type sendStream struct {
 	// or because Write returned the error (for remote cancellations).
 	cancellationFlagged bool
 	cancelled           bool // both local and remote cancellations
-	closedForShutdown   bool // set by closeForShutdown
-	completed           bool // set when this stream has been reported to the streamSender as completed
+	closedForShutdown   bool  // set by closeForShutdown
+	completed           bool  // set when this stream has been reported to the streamSender as completed
+	ctxState            uint8 // 0=live, 1=closed(nil), 2=canceled(finalError)
 
 	dataForWriting []byte // during a Write() call, this slice is the part of p that still needs to be sent out
 	nextFrame      *wire.StreamFrame
@@ -119,12 +121,14 @@ func initSendStream(
 	sender streamSender,
 	flowController flowcontrol.StreamFlowController,
 ) {
+	if ctx == nil {
+		panic("cannot create context from nil parent")
+	}
 	s.streamID = streamID
 	s.sender = sender
 	s.flowController = flowController
-	s.writeChan = make(chan struct{}, 1)
 	s.priorityState.Store(packStreamPriority(defaultUrgency, true, 0))
-	s.ctx, s.ctxCancel = context.WithCancelCause(ctx)
+	s.parentCtx = ctx
 }
 
 func (s *sendStream) StreamID() protocol.StreamID {
@@ -269,6 +273,9 @@ func (s *sendStream) write(p []byte) (bool /* is newly completed */, int, error)
 					s.deadlineTimer = utils.GetTimer()
 				}
 				s.deadlineTimer.Reset(deadline)
+			}
+			if s.writeChan == nil {
+				s.writeChan = make(chan struct{}, 1)
 			}
 			s.writeWaiting.Store(true)
 		}
@@ -551,6 +558,18 @@ func (s *sendStream) Close() error {
 		s.cancellationFlagged = true
 	}
 	completed := s.isNewlyCompleted()
+	var ctxCancel context.CancelCauseFunc
+	if !cancelled {
+		if s.ctx != nil {
+			ctxCancel = s.ctxCancel
+		} else if s.ctxState == 0 {
+			if s.parentCtx.Err() != nil {
+				s.ctx = s.parentCtx
+			} else {
+				s.ctxState = 1
+			}
+		}
+	}
 	s.mutex.Unlock()
 
 	if completed {
@@ -561,7 +580,9 @@ func (s *sendStream) Close() error {
 	}
 	s.sender.onHasStreamData(s.streamID, s) // need to send the FIN, must be called without holding the mutex
 
-	s.ctxCancel(nil)
+	if ctxCancel != nil {
+		ctxCancel(nil)
+	}
 	return nil
 }
 
@@ -598,7 +619,17 @@ func (s *sendStream) cancelWrite(errorCode qerr.StreamErrorCode, remote bool) {
 	}
 	s.cancelled = true
 	s.finalError = &StreamError{StreamID: s.streamID, ErrorCode: errorCode, Remote: remote}
-	s.ctxCancel(s.finalError)
+	var ctxCancel context.CancelCauseFunc
+	finalErr := s.finalError
+	if s.ctx != nil {
+		ctxCancel = s.ctxCancel
+	} else if s.ctxState == 0 {
+		if s.parentCtx.Err() != nil {
+			s.ctx = s.parentCtx
+		} else {
+			s.ctxState = 2
+		}
+	}
 	// This stream will not retransmit anything: return the buffers it owns.
 	// In-flight frames are released when the peer acknowledges them, when they
 	// are declared lost, or (on connection shutdown) by ReleaseStreamFrames.
@@ -611,6 +642,9 @@ func (s *sendStream) cancelWrite(errorCode qerr.StreamErrorCode, remote bool) {
 	}
 	s.mutex.Unlock()
 
+	if ctxCancel != nil {
+		ctxCancel(finalErr)
+	}
 	s.signalWrite()
 	s.sender.onHasStreamControlFrame(s.streamID, s)
 }
@@ -649,6 +683,20 @@ func (s *sendStream) getControlFrame(time.Time) (_ ackhandler.Frame, ok, hasMore
 }
 
 func (s *sendStream) Context() context.Context {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.ctx == nil {
+		switch s.ctxState {
+		case 0:
+			s.ctx, s.ctxCancel = context.WithCancelCause(s.parentCtx)
+		case 1:
+			s.ctx, s.ctxCancel = context.WithCancelCause(context.WithoutCancel(s.parentCtx))
+			s.ctxCancel(nil)
+		case 2:
+			s.ctx, s.ctxCancel = context.WithCancelCause(context.WithoutCancel(s.parentCtx))
+			s.ctxCancel(s.finalError)
+		}
+	}
 	return s.ctx
 }
 
