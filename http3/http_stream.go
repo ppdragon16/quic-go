@@ -221,6 +221,7 @@ type requestStream struct {
 	response           *http.Response
 	inlineResponse     http.Response
 	inlineState        stateTrackingStream
+	inlineDatagram     datagrammer
 	trace              *httptrace.ClientTrace
 
 	sentRequest   bool

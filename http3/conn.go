@@ -245,7 +245,8 @@ func (c *connection) openRequestStream(
 	var datagrams *datagrammer
 	qstr := str
 	if c.enableDatagrams {
-		datagrams = c.newStreamDatagrammer(str.StreamID())
+		initStreamDatagrammer(c, &rs.inlineDatagram, str.StreamID())
+		datagrams = &rs.inlineDatagram
 		c.streamMx.Lock()
 		c.streams[str.StreamID()] = datagrams
 		c.activeStreams++
@@ -305,27 +306,68 @@ func (c *connection) acceptStream(ctx context.Context) (quic.Stream, *datagramme
 		setter = datagrams
 	}
 	if c.perspective == protocol.PerspectiveServer && (c.enableDatagrams || c.idleTimeout > 0) {
-		strID := str.StreamID()
-		c.streamMx.Lock()
-		c.activeStreams++
-		var recvErr error
-		if c.enableDatagrams {
-			c.streams[strID] = datagrams
-			recvErr = c.datagramRecvErr
-		}
-		if c.idleTimeout > 0 && c.activeStreams == 1 {
-			c.idleTimerGen++
-			if c.idleTimer != nil {
-				c.idleTimer.Stop()
-			}
-		}
-		c.streamMx.Unlock()
-		if datagrams != nil && recvErr != nil {
-			datagrams.SetReceiveError(recvErr)
-		}
+		c.registerAcceptedStream(str.StreamID(), datagrams)
 		str = newStateTrackingStream(str, c, setter)
 	}
 	return str, datagrams, nil
+}
+
+// serverStream co-locates all per-request HTTP/3 server wrappers inside a
+// single heap allocation so hijacked streams (e.g. MASQUE) avoid 4 separate
+// allocations while still allowing responseWriter to be returned/collected.
+type serverStream struct {
+	stream
+	inlineState    stateTrackingStream
+	inlineDatagram datagrammer
+	inlineBody     body
+}
+
+func (c *connection) acceptServerStream(ctx context.Context) (*serverStream, error) {
+	str, err := c.AcceptStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ss := &serverStream{}
+	var datagrams *datagrammer
+	var setter errorSetter
+	if c.enableDatagrams {
+		initStreamDatagrammer(c, &ss.inlineDatagram, str.StreamID())
+		datagrams = &ss.inlineDatagram
+		setter = datagrams
+	}
+	qstr := str
+	if c.perspective == protocol.PerspectiveServer && (c.enableDatagrams || c.idleTimeout > 0) {
+		c.registerAcceptedStream(str.StreamID(), datagrams)
+		initStateTrackingStream(&ss.inlineState, str, c, setter)
+		qstr = &ss.inlineState
+	}
+	ss.stream = stream{
+		Stream:    qstr,
+		conn:      c,
+		fp:        frameParser{r: qstr, conn: c},
+		datagrams: datagrams,
+	}
+	return ss, nil
+}
+
+func (c *connection) registerAcceptedStream(strID protocol.StreamID, datagrams *datagrammer) {
+	c.streamMx.Lock()
+	c.activeStreams++
+	var recvErr error
+	if c.enableDatagrams {
+		c.streams[strID] = datagrams
+		recvErr = c.datagramRecvErr
+	}
+	if c.idleTimeout > 0 && c.activeStreams == 1 {
+		c.idleTimerGen++
+		if c.idleTimer != nil {
+			c.idleTimer.Stop()
+		}
+	}
+	c.streamMx.Unlock()
+	if datagrams != nil && recvErr != nil {
+		datagrams.SetReceiveError(recvErr)
+	}
 }
 
 func (c *connection) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
@@ -466,16 +508,21 @@ type prefixDatagramSender interface {
 	SendDatagramWithPrefix(prefix, payload []byte) error
 }
 
-func (c *connection) newStreamDatagrammer(streamID protocol.StreamID) *datagrammer {
+func initStreamDatagrammer(c *connection, d *datagrammer, streamID protocol.StreamID) {
 	// Quarter-stream-ID varint prefix is immutable for the lifetime of the stream.
 	// Pre-encoding it inline inside datagrammer avoids per-stream closure and
 	// prefix-slice allocations as well as per-datagram stack-buffer escapes.
-	d := &datagrammer{conn: c}
+	*d = datagrammer{conn: c}
 	if s, ok := c.Connection.(prefixDatagramSender); ok {
 		d.prefixSender = s
 	}
 	prefix := quicvarint.Append(d.prefixBuf[:0], uint64(streamID/4))
 	d.prefixLen = uint8(len(prefix))
+}
+
+func (c *connection) newStreamDatagrammer(streamID protocol.StreamID) *datagrammer {
+	d := &datagrammer{}
+	initStreamDatagrammer(c, d, streamID)
 	return d
 }
 

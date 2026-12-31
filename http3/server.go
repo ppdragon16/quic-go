@@ -611,7 +611,7 @@ func (s *Server) handleConn(conn quic.Connection) error {
 	// Process all requests immediately.
 	// It's the client's responsibility to decide which requests are eligible for 0-RTT.
 	for {
-		str, datagrams, err := hconn.acceptStream(s.graceCtx)
+		ss, err := hconn.acceptServerStream(s.graceCtx)
 		if err != nil {
 			// server (not gracefully) closed, close the connection immediately
 			if s.closeCtx.Err() != nil {
@@ -646,13 +646,13 @@ func (s *Server) handleConn(conn quic.Connection) error {
 			break
 		}
 
-		nextStreamID = max(nextStreamID, str.StreamID()+4)
+		nextStreamID = max(nextStreamID, ss.StreamID()+4)
 		wg.Add(1)
 		go func() {
-			// handleRequest will return once the request has been handled,
+			// handleServerStream will return once the request has been handled,
 			// or the underlying connection is closed
 			defer wg.Done()
-			s.handleRequest(hconn, str, datagrams, hconn.decoder)
+			s.handleServerStream(hconn, ss, hconn.decoder)
 		}()
 	}
 	wg.Wait()
@@ -667,9 +667,21 @@ func (s *Server) maxHeaderBytes() uint64 {
 }
 
 func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *datagrammer, decoder *qpack.Decoder) {
-	var ufh unknownFrameHandlerFunc
+	ss := &serverStream{
+		stream: stream{
+			Stream:    str,
+			conn:      conn,
+			fp:        frameParser{r: str, conn: conn},
+			datagrams: datagrams,
+		},
+	}
+	s.handleServerStream(conn, ss, decoder)
+}
+
+func (s *Server) handleServerStream(conn *connection, ss *serverStream, decoder *qpack.Decoder) {
+	str := ss.Stream
 	if s.StreamHijacker != nil {
-		ufh = func(ft FrameType, e error) (processed bool, err error) {
+		ss.fp.unknownFrameHandler = func(ft FrameType, e error) (processed bool, err error) {
 			id, _ := conn.Context().Value(quic.ConnectionTracingKey).(quic.ConnectionTracingID)
 			return s.StreamHijacker(
 				ft,
@@ -679,8 +691,8 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 			)
 		}
 	}
-	fp := frameParser{conn: conn, r: str, unknownFrameHandler: ufh}
-	frame, err := fp.ParseNext()
+	frame, err := ss.fp.ParseNext()
+	ss.fp.unknownFrameHandler = nil
 	if err != nil {
 		if !errors.Is(err, errHijacked) {
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
@@ -732,9 +744,9 @@ func (s *Server) handleRequest(conn *connection, str quic.Stream, datagrams *dat
 	if _, ok := req.Header["Content-Length"]; ok && req.ContentLength >= 0 {
 		contentLength = req.ContentLength
 	}
-	hstr := newStream(str, conn, datagrams, nil)
-	hstr.fp.qr = fp.qr
-	req.Body = newBody(hstr, contentLength)
+	hstr := &ss.stream
+	ss.inlineBody = makeBody(hstr, contentLength)
+	req.Body = &ss.inlineBody
 
 	if s.Logger != nil {
 		s.Logger.Debug("handling request", "method", req.Method, "host", req.Host, "uri", req.RequestURI)
