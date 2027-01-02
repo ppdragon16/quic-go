@@ -387,6 +387,15 @@ func (s *stream) SendDatagram(b []byte) error {
 	return s.datagrams.Send(b)
 }
 
+// SendDatagramWithContextID sends an HTTP/3 datagram prefixed with contextID
+// without requiring the caller to allocate or copy into a temporary buffer.
+func (s *stream) SendDatagramWithContextID(contextID byte, b []byte) error {
+	if s.datagrams == nil {
+		return errors.New("http3: datagram support disabled")
+	}
+	return s.datagrams.SendWithContextID(contextID, b)
+}
+
 // ReleaseDatagram returns a datagram buffer handed out by ReceiveDatagram to
 // the connection's receive pool. Callers that are done with the payload (for
 // example after copying it out) must release it exactly once; a buffer that is

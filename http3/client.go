@@ -27,6 +27,10 @@ const (
 	MethodHead0RTT = "HEAD_0RTT"
 )
 
+// ErrNoMoreStreams is returned by ClientConn.TryOpenRequestStream when the
+// peer's bidirectional stream limit has been reached.
+var ErrNoMoreStreams = errors.New("http3: no more streams")
+
 const (
 	defaultUserAgent              = "quic-go HTTP/3"
 	defaultMaxResponseHeaderBytes = 10 * 1 << 20 // 10 MB
@@ -122,7 +126,21 @@ func newClientConn(
 
 // OpenRequestStream opens a new request stream on the HTTP/3 connection.
 func (c *ClientConn) OpenRequestStream(ctx context.Context) (RequestStream, error) {
-	return c.connection.openRequestStream(ctx, c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
+	str, err := c.connection.openRequestStream(ctx, c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	return str, nil
+}
+
+// TryOpenRequestStream opens a new request stream without blocking on peer stream limits.
+// It returns ErrNoMoreStreams if the peer's stream limit has been reached.
+func (c *ClientConn) TryOpenRequestStream() (RequestStream, error) {
+	str, err := c.connection.tryOpenRequestStream(c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	return str, nil
 }
 
 func (c *ClientConn) setupConn() error {

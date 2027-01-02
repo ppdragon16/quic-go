@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 
 	"github.com/daeuniverse/quic-go/internal/utils/ringbuffer"
+	quicpool "github.com/daeuniverse/quic-go/pool"
+	"github.com/daeuniverse/quic-go/quicvarint"
 )
 
 const maxQuarterStreamID = 1<<60 - 1
@@ -17,7 +19,7 @@ type datagrammer struct {
 	// avoids per-stream closure, prefix-slice, and channel allocations.
 	conn         *connection
 	prefixSender prefixDatagramSender
-	prefixBuf    [8]byte
+	prefixBuf    [9]byte // quarter-stream-ID varint followed by immutable context ID 0 byte
 	prefixLen    uint8
 
 	// Fallback callbacks used by unit tests (newDatagrammer).
@@ -74,12 +76,40 @@ func (d *datagrammer) Send(b []byte) error {
 		return *errPtr
 	}
 	if d.prefixSender != nil {
-		return d.prefixSender.SendDatagramWithPrefix(d.prefixBuf[:d.prefixLen], b)
+		return d.prefixSender.SendDatagramWithPrefix(d.prefixBuf[:d.prefixLen:d.prefixLen], b)
 	}
 	if d.conn != nil {
-		return d.conn.sendDatagramWithPrefix(d.prefixBuf[:d.prefixLen], b)
+		return d.conn.sendDatagramWithPrefix(d.prefixBuf[:d.prefixLen:d.prefixLen], b)
 	}
 	return d.sendDatagram(b)
+}
+
+func (d *datagrammer) SendWithContextID(contextID byte, b []byte) error {
+	if errPtr := d.sendErr.Load(); errPtr != nil {
+		return *errPtr
+	}
+	if d.prefixSender != nil || d.conn != nil {
+		var pfx []byte
+		if contextID == 0 {
+			// Fast path: prefixBuf[d.prefixLen] is pre-initialized to 0 and immutable.
+			pfx = d.prefixBuf[:d.prefixLen+1:d.prefixLen+1]
+		} else {
+			var tmp [10]byte // max 8B quarter-stream-ID + 2B varint for byte contextID (0..255)
+			n := copy(tmp[:], d.prefixBuf[:d.prefixLen])
+			pfx = quicvarint.Append(tmp[:n], uint64(contextID))
+		}
+		if d.prefixSender != nil {
+			return d.prefixSender.SendDatagramWithPrefix(pfx, b)
+		}
+		return d.conn.sendDatagramWithPrefix(pfx, b)
+	}
+	cidLen := quicvarint.Len(uint64(contextID))
+	buf := quicpool.GetBuffer(cidLen + len(b))
+	data := quicvarint.Append(buf[:0], uint64(contextID))
+	data = append(data, b...)
+	err := d.sendDatagram(data)
+	quicpool.PutBuffer(buf)
+	return err
 }
 
 // releaseQueued returns datagrams that were received but never consumed.

@@ -225,22 +225,19 @@ func (c *connection) clearStream(id quic.StreamID) {
 	}
 }
 
-func (c *connection) openRequestStream(
-	ctx context.Context,
+func (c *connection) wrapRequestStream(
+	trace *httptrace.ClientTrace,
+	str quic.Stream,
 	requestWriter *requestWriter,
 	disableCompression bool,
 	maxHeaderBytes uint64,
-) (*requestStream, error) {
-	str, err := c.Connection.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, err
-	}
+) *requestStream {
 	rs := &requestStream{
 		requestWriter:      requestWriter,
 		decoder:            c.decoder,
 		disableCompression: disableCompression,
 		maxHeaderBytes:     maxHeaderBytes,
-		trace:              httptrace.ContextClientTrace(ctx),
+		trace:              trace,
 	}
 	var datagrams *datagrammer
 	qstr := str
@@ -267,7 +264,37 @@ func (c *connection) openRequestStream(
 		maxTrailerBytes: maxHeaderBytes,
 	}
 	rs.response = &rs.inlineResponse
-	return rs, nil
+	return rs
+}
+
+func (c *connection) openRequestStream(
+	ctx context.Context,
+	requestWriter *requestWriter,
+	disableCompression bool,
+	maxHeaderBytes uint64,
+) (*requestStream, error) {
+	str, err := c.Connection.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.wrapRequestStream(httptrace.ContextClientTrace(ctx), str, requestWriter, disableCompression, maxHeaderBytes), nil
+}
+
+func (c *connection) tryOpenRequestStream(
+	requestWriter *requestWriter,
+	disableCompression bool,
+	maxHeaderBytes uint64,
+) (*requestStream, error) {
+	str, err := c.Connection.OpenStream()
+	if err != nil {
+		var ptrErr *quic.StreamLimitReachedError
+		var valErr quic.StreamLimitReachedError
+		if errors.As(err, &ptrErr) || errors.As(err, &valErr) {
+			return nil, ErrNoMoreStreams
+		}
+		return nil, err
+	}
+	return c.wrapRequestStream(nil, str, requestWriter, disableCompression, maxHeaderBytes), nil
 }
 
 func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http.Header, error) {
@@ -518,6 +545,7 @@ func initStreamDatagrammer(c *connection, d *datagrammer, streamID protocol.Stre
 	}
 	prefix := quicvarint.Append(d.prefixBuf[:0], uint64(streamID/4))
 	d.prefixLen = uint8(len(prefix))
+	d.prefixBuf[d.prefixLen] = 0
 }
 
 func (c *connection) newStreamDatagrammer(streamID protocol.StreamID) *datagrammer {
