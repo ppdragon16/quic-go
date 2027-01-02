@@ -131,14 +131,14 @@ func (s *stream) Read(b []byte) (int, error) {
 					if err := s.parseTrailer(s.Stream, f.Length); err != nil {
 						return 0, err
 					}
-				} else if s.trailerRsp != nil {
+				} else {
 					hdr, err := s.conn.decodeTrailers(s.Stream, f.Length, s.maxTrailerBytes)
 					if err != nil {
 						return 0, err
 					}
-					s.trailerRsp.Trailer = hdr
-				} else if _, err := s.conn.decodeTrailers(s.Stream, f.Length, s.maxTrailerBytes); err != nil {
-					return 0, err
+					if s.trailerRsp != nil {
+						s.trailerRsp.Trailer = hdr
+					}
 				}
 				continue
 			default:
@@ -425,25 +425,48 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 
 // ReadConnectStatus reads and validates an HTTP/3 response header block for a
 // CONNECT tunnel without allocating an http.Header map or value slab.
+// Non-terminal 1xx informational responses are skipped (up to max1xxResponses).
 func (s *requestStream) ReadConnectStatus() (int, string, error) {
-	headerBlock, pooled, err := s.readResponseHeaderBlock()
-	if err != nil {
-		return 0, "", err
-	}
-	defer putQPACKDecodeBuf(headerBlock, pooled)
-	hdr, err := parseHeadersIncrementalMode(s.decoder.Decode(headerBlock), false, true, int(s.maxHeaderBytes))
-	if err != nil {
-		return 0, "", s.handleHeaderParseError(err)
-	}
-	if hdr.Status == "" {
-		return 0, "", s.handleHeaderParseError(errors.New("missing status field"))
-	}
-	statusCode, statusStr, err := parseStatusCode(hdr.Status)
-	if err != nil {
-		return 0, "", s.handleHeaderParseError(err)
+	const max1xxResponses = 5
+	num1xx := 0
+	var (
+		statusCode    int
+		statusStr     string
+		contentLength int64
+	)
+	for {
+		headerBlock, pooled, err := s.readResponseHeaderBlock()
+		if err != nil {
+			return 0, "", err
+		}
+		hdr, err := parseHeadersIncrementalMode(s.decoder.Decode(headerBlock), false, true, int(s.maxHeaderBytes))
+		if err != nil {
+			putQPACKDecodeBuf(headerBlock, pooled)
+			return 0, "", s.handleHeaderParseError(err)
+		}
+		if hdr.Status == "" {
+			putQPACKDecodeBuf(headerBlock, pooled)
+			return 0, "", s.handleHeaderParseError(errors.New("missing status field"))
+		}
+		statusCode, statusStr, err = parseStatusCode(hdr.Status)
+		putQPACKDecodeBuf(headerBlock, pooled)
+		if err != nil {
+			return 0, "", s.handleHeaderParseError(err)
+		}
+		contentLength = hdr.ContentLength
+		if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+			num1xx++
+			if num1xx > max1xxResponses {
+				s.Stream.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				return 0, "", errors.New("http: too many 1xx informational responses")
+			}
+			continue
+		}
+		break
 	}
 	isSuccessfulConnect := s.isConnect && statusCode >= 200 && statusCode < 300
-	bodyContentLength := hdr.ContentLength
+	bodyContentLength := contentLength
 	if isSuccessfulConnect {
 		bodyContentLength = -1
 	} else if s.isHead || !bodyAllowedForStatus(statusCode) {

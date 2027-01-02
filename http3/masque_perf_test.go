@@ -428,6 +428,15 @@ func TestSendConnectRequestAndReadConnectStatus(t *testing.T) {
 		case "reject.test:443":
 			w.Header().Set("Server", "test")
 			w.WriteHeader(http.StatusForbidden)
+		case "earlyhints.test:443":
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Set("Server", "test")
+			w.WriteHeader(http.StatusOK)
+		case "too-many-1xx.test:443":
+			for range 6 {
+				w.WriteHeader(http.StatusContinue)
+			}
+			w.WriteHeader(http.StatusOK)
 		case "trailer.test:443":
 			w.Header().Set("Server", "test")
 			w.WriteHeader(http.StatusOK)
@@ -472,9 +481,10 @@ func TestSendConnectRequestAndReadConnectStatus(t *testing.T) {
 	require.NoError(t, err)
 	cc := tr.NewClientConn(qconn)
 
-	// Invalid host header rejected before sending.
+	// Empty and invalid host headers rejected before sending.
 	sBad, err := cc.OpenRequestStreamNoDatagrams(ctx)
 	require.NoError(t, err)
+	require.Error(t, sBad.(*requestStream).SendConnectRequest("", nil))
 	require.Error(t, sBad.(*requestStream).SendConnectRequest("bad host\r\n:443", nil))
 	sBad.CancelRead(0)
 	sBad.CancelWrite(0)
@@ -510,6 +520,26 @@ func TestSendConnectRequestAndReadConnectStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(got))
 	_ = rsTr.Close()
+
+	// Non-terminal 1xx informational response is skipped before returning 200 OK.
+	s1xx, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	rs1xx := s1xx.(*requestStream)
+	require.NoError(t, rs1xx.SendConnectRequest("earlyhints.test:443", nil))
+	code, status, err = rs1xx.ReadConnectStatus()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "200 OK", status)
+	s1xx.CancelRead(0)
+	s1xx.CancelWrite(0)
+
+	// More than 5 consecutive 1xx responses fail with the same error as ClientConn.doRequest.
+	sTooMany, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	rsTooMany := sTooMany.(*requestStream)
+	require.NoError(t, rsTooMany.SendConnectRequest("too-many-1xx.test:443", nil))
+	_, _, err = rsTooMany.ReadConnectStatus()
+	require.EqualError(t, err, "http: too many 1xx informational responses")
 }
 
 func TestFrameParseErrorFormatAndUnwrap(t *testing.T) {

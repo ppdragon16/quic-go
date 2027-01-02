@@ -51,7 +51,7 @@ func (w *requestWriter) WriteConnectRequestHeader(str quic.Stream, authority str
 	if err != nil {
 		return err
 	}
-	if !httpguts.ValidHostHeader(host) {
+	if host == "" || !httpguts.ValidHostHeader(host) {
 		return errors.New("http3: invalid Host header")
 	}
 
