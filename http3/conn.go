@@ -231,19 +231,21 @@ func (c *connection) wrapRequestStream(
 	requestWriter *requestWriter,
 	disableCompression bool,
 	maxHeaderBytes uint64,
+	withDatagrams bool,
+	withInlineResponse bool,
 ) *requestStream {
-	rs := &requestStream{
-		requestWriter:      requestWriter,
-		decoder:            c.decoder,
-		disableCompression: disableCompression,
-		maxHeaderBytes:     maxHeaderBytes,
-		trace:              trace,
-	}
-	var datagrams *datagrammer
-	qstr := str
-	if c.enableDatagrams {
-		initStreamDatagrammer(c, &rs.inlineDatagram, str.StreamID())
-		datagrams = &rs.inlineDatagram
+	if withDatagrams && c.enableDatagrams {
+		drs := &datagramRequestStream{
+			rs: requestStream{
+				requestWriter:      requestWriter,
+				decoder:            c.decoder,
+				disableCompression: disableCompression,
+				maxHeaderBytes:     maxHeaderBytes,
+				trace:              trace,
+			},
+		}
+		initStreamDatagrammer(c, &drs.inlineDatagram, str.StreamID())
+		datagrams := &drs.inlineDatagram
 		c.streamMx.Lock()
 		c.streams[str.StreamID()] = datagrams
 		c.activeStreams++
@@ -252,19 +254,52 @@ func (c *connection) wrapRequestStream(
 		if recvErr != nil {
 			datagrams.SetReceiveError(recvErr)
 		}
-		initStateTrackingStream(&rs.inlineState, str, c, datagrams)
-		qstr = &rs.inlineState
+		initStateTrackingStream(&drs.inlineState, str, c, datagrams)
+		qstr := &drs.inlineState
+		drs.rs.stream = stream{
+			Stream:          qstr,
+			conn:            c,
+			fp:              frameParser{r: qstr, conn: c},
+			datagrams:       datagrams,
+			trailerRsp:      &drs.inlineResponse,
+			maxTrailerBytes: maxHeaderBytes,
+		}
+		drs.rs.response = &drs.inlineResponse
+		return &drs.rs
 	}
-	rs.stream = stream{
-		Stream:          qstr,
-		conn:            c,
-		fp:              frameParser{r: qstr, conn: c},
-		datagrams:       datagrams,
-		trailerRsp:      &rs.inlineResponse,
-		maxTrailerBytes: maxHeaderBytes,
+	if withInlineResponse {
+		frs := &fullRequestStream{
+			rs: requestStream{
+				stream: stream{
+					Stream:          str,
+					conn:            c,
+					fp:              frameParser{r: str, conn: c},
+					maxTrailerBytes: maxHeaderBytes,
+				},
+				requestWriter:      requestWriter,
+				decoder:            c.decoder,
+				disableCompression: disableCompression,
+				maxHeaderBytes:     maxHeaderBytes,
+				trace:              trace,
+			},
+		}
+		frs.rs.trailerRsp = &frs.inlineResponse
+		frs.rs.response = &frs.inlineResponse
+		return &frs.rs
 	}
-	rs.response = &rs.inlineResponse
-	return rs
+	return &requestStream{
+		stream: stream{
+			Stream:          str,
+			conn:            c,
+			fp:              frameParser{r: str, conn: c},
+			maxTrailerBytes: maxHeaderBytes,
+		},
+		requestWriter:      requestWriter,
+		decoder:            c.decoder,
+		disableCompression: disableCompression,
+		maxHeaderBytes:     maxHeaderBytes,
+		trace:              trace,
+	}
 }
 
 func (c *connection) openRequestStream(
@@ -277,7 +312,20 @@ func (c *connection) openRequestStream(
 	if err != nil {
 		return nil, err
 	}
-	return c.wrapRequestStream(httptrace.ContextClientTrace(ctx), str, requestWriter, disableCompression, maxHeaderBytes), nil
+	return c.wrapRequestStream(httptrace.ContextClientTrace(ctx), str, requestWriter, disableCompression, maxHeaderBytes, c.enableDatagrams, true), nil
+}
+
+func (c *connection) openRequestStreamNoDatagrams(
+	ctx context.Context,
+	requestWriter *requestWriter,
+	disableCompression bool,
+	maxHeaderBytes uint64,
+) (*requestStream, error) {
+	str, err := c.Connection.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.wrapRequestStream(httptrace.ContextClientTrace(ctx), str, requestWriter, disableCompression, maxHeaderBytes, false, false), nil
 }
 
 func (c *connection) tryOpenRequestStream(
@@ -294,7 +342,24 @@ func (c *connection) tryOpenRequestStream(
 		}
 		return nil, err
 	}
-	return c.wrapRequestStream(nil, str, requestWriter, disableCompression, maxHeaderBytes), nil
+	return c.wrapRequestStream(nil, str, requestWriter, disableCompression, maxHeaderBytes, c.enableDatagrams, true), nil
+}
+
+func (c *connection) tryOpenRequestStreamNoDatagrams(
+	requestWriter *requestWriter,
+	disableCompression bool,
+	maxHeaderBytes uint64,
+) (*requestStream, error) {
+	str, err := c.Connection.OpenStream()
+	if err != nil {
+		var ptrErr *quic.StreamLimitReachedError
+		var valErr quic.StreamLimitReachedError
+		if errors.As(err, &ptrErr) || errors.As(err, &valErr) {
+			return nil, ErrNoMoreStreams
+		}
+		return nil, err
+	}
+	return c.wrapRequestStream(nil, str, requestWriter, disableCompression, maxHeaderBytes, false, false), nil
 }
 
 func (c *connection) decodeTrailers(r io.Reader, l, maxHeaderBytes uint64) (http.Header, error) {

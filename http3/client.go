@@ -143,6 +143,29 @@ func (c *ClientConn) TryOpenRequestStream() (RequestStream, error) {
 	return str, nil
 }
 
+// OpenRequestStreamNoDatagrams opens a new request stream without attaching
+// HTTP/3 datagram or stream-state tracking overhead. Callers that need
+// SendDatagram/ReceiveDatagram (e.g. CONNECT-UDP) must use OpenRequestStream.
+func (c *ClientConn) OpenRequestStreamNoDatagrams(ctx context.Context) (RequestStream, error) {
+	str, err := c.connection.openRequestStreamNoDatagrams(ctx, c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	return str, nil
+}
+
+// TryOpenRequestStreamNoDatagrams opens a new request stream without blocking
+// on peer stream limits and without attaching HTTP/3 datagram or stream-state
+// tracking overhead. It returns ErrNoMoreStreams if the peer's stream limit
+// has been reached.
+func (c *ClientConn) TryOpenRequestStreamNoDatagrams() (RequestStream, error) {
+	str, err := c.connection.tryOpenRequestStreamNoDatagrams(c.requestWriter, c.disableCompression, c.maxResponseHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	return str, nil
+}
+
 func (c *ClientConn) setupConn() error {
 	// open the control stream
 	str, err := c.connection.OpenUniStream()

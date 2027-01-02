@@ -3,6 +3,8 @@ package http3
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/daeuniverse/quic-go/internal/protocol"
 	"github.com/daeuniverse/quic-go/internal/testdata"
 	"github.com/daeuniverse/quic-go/quicvarint"
+	"github.com/quic-go/qpack"
 	tls "github.com/refraction-networking/utls"
 	"github.com/stretchr/testify/require"
 )
@@ -287,5 +290,312 @@ func TestTryOpenRequestStreamLimit(t *testing.T) {
 		sOpenClosed, err := cc.OpenRequestStream(ctx)
 		require.True(t, sOpenClosed == nil, "expected untyped nil RequestStream from OpenRequestStream on closed connection")
 		require.Error(t, err)
+	})
+}
+
+func TestOpenRequestStreamNoDatagrams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			w.Header().Set("Server", "test-proxy")
+			w.Header().Set("Trailer", "X-End")
+			w.WriteHeader(http.StatusOK)
+			str := w.(HTTPStreamer).HTTPStream()
+			buf := make([]byte, 64)
+			n, err := str.Read(buf)
+			if n > 0 {
+				_, _ = str.Write(buf[:n])
+			}
+			if err == nil || errors.Is(err, io.EOF) {
+				_ = str.Close()
+			}
+			return
+		}
+		w.Header().Set("X-Mode", "normal")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	srv := &Server{
+		Handler:         handler,
+		TLSConfig:       ConfigureTLSConfig(testdata.GetTLSConfig()),
+		EnableDatagrams: true,
+		QUICConfig: &quic.Config{
+			EnableDatagrams:        true,
+			MaxIncomingStreams:     1,
+			Allow0RTT:              true,
+		},
+	}
+	ln, err := quic.ListenAddrEarly("127.0.0.1:0", srv.TLSConfig, srv.QUICConfig)
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() { _ = srv.ServeListener(ln) }()
+	defer srv.Close()
+
+	tr := &Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{NextProtoH3}},
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	defer tr.Close()
+
+	qconn, err := quic.DialAddr(ctx, ln.Addr().String(), tr.TLSClientConfig, tr.QUICConfig)
+	require.NoError(t, err)
+	cc := tr.NewClientConn(qconn)
+
+	// OpenRequestStreamNoDatagrams must not register in c.streams or attach stateTrackingStream.
+	s1, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	rs1 := s1.(*requestStream)
+	require.Nil(t, rs1.datagrams)
+	_, isTracked := rs1.stream.Stream.(*stateTrackingStream)
+	require.False(t, isTracked)
+	cc.connection.streamMx.Lock()
+	streamCount := len(cc.connection.streams)
+	cc.connection.streamMx.Unlock()
+	require.Zero(t, streamCount)
+
+	require.EqualError(t, s1.SendDatagram([]byte("x")), "http3: datagram support disabled")
+	_, err = s1.ReceiveDatagram(ctx)
+	require.EqualError(t, err, "http3: datagram support disabled")
+
+	// Stream limit returns ErrNoMoreStreams with untyped nil interface.
+	sLimit, err := cc.TryOpenRequestStreamNoDatagrams()
+	require.True(t, sLimit == nil)
+	require.ErrorIs(t, err, ErrNoMoreStreams)
+
+	// SendConnectRequest + ReadConnectStatus + bidirectional DATA round-trip.
+	require.NoError(t, rs1.SendConnectRequest("example.com:443", http.Header{"Proxy-Authorization": {"Basic abc"}}))
+	require.Error(t, rs1.SendConnectRequest("example.com:443", nil))
+	code, status, err := rs1.ReadConnectStatus()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "200 OK", status)
+	_, err = rs1.Write([]byte("ping"))
+	require.NoError(t, err)
+	require.NoError(t, rs1.Close())
+	got, err := io.ReadAll(rs1)
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(got))
+
+	// Lazy http.Response allocation on ReadResponse still works on a NoDatagrams stream.
+	var s2 RequestStream
+	require.Eventually(t, func() bool {
+		var oerr error
+		s2, oerr = cc.TryOpenRequestStreamNoDatagrams()
+		return oerr == nil
+	}, 3*time.Second, 20*time.Millisecond)
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	require.NoError(t, err)
+	require.NoError(t, s2.SendRequestHeader(req))
+	rsp, err := s2.ReadResponse()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	require.Equal(t, "normal", rsp.Header.Get("X-Mode"))
+	body, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(body))
+	_ = rsp.Body.Close()
+
+	// Closed connection returns untyped nil and close error (not ErrNoMoreStreams).
+	require.NoError(t, qconn.CloseWithError(0, "done"))
+	sClosed, err := cc.TryOpenRequestStreamNoDatagrams()
+	require.True(t, sClosed == nil)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, ErrNoMoreStreams))
+
+	sOpenClosed, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.True(t, sOpenClosed == nil)
+	require.Error(t, err)
+}
+
+func TestSendConnectRequestAndReadConnectStatus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var hdrMu sync.Mutex
+	var gotMethod, gotAuth, gotProxyAuth, gotUA string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		gotMethod = r.Method
+		gotAuth = r.Host
+		gotProxyAuth = r.Header.Get("Proxy-Authorization")
+		gotUA = r.Header.Get("User-Agent")
+		hdrMu.Unlock()
+		switch r.Host {
+		case "reject.test:443":
+			w.Header().Set("Server", "test")
+			w.WriteHeader(http.StatusForbidden)
+		case "trailer.test:443":
+			w.Header().Set("Server", "test")
+			w.WriteHeader(http.StatusOK)
+			str := w.(HTTPStreamer).HTTPStream()
+			uw := str.(interface{ writeUnframed([]byte) (int, error) })
+			_, _ = uw.writeUnframed((&dataFrame{Length: 0}).Append(nil))
+			_, _ = str.Write([]byte("hello"))
+			// Append a valid trailing HEADERS frame.
+			pb := getHeaderEncoderBuf()
+			pb.enc.WriteField(qpack.HeaderField{Name: "x-end", Value: "1"})
+			tb := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
+			tb = append(tb, pb.headerBuf.Bytes()...)
+			_, _ = uw.writeUnframed(tb)
+			putHeaderEncoderBuf(pb)
+			_ = str.Close()
+		default:
+			w.Header().Set("Server", "test")
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	srv := &Server{
+		Handler:         handler,
+		TLSConfig:       ConfigureTLSConfig(testdata.GetTLSConfig()),
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	ln, err := quic.ListenAddrEarly("127.0.0.1:0", srv.TLSConfig, srv.QUICConfig)
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() { _ = srv.ServeListener(ln) }()
+	defer srv.Close()
+
+	tr := &Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{NextProtoH3}},
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	defer tr.Close()
+
+	qconn, err := quic.DialAddr(ctx, ln.Addr().String(), tr.TLSClientConfig, tr.QUICConfig)
+	require.NoError(t, err)
+	cc := tr.NewClientConn(qconn)
+
+	// Invalid host header rejected before sending.
+	sBad, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	require.Error(t, sBad.(*requestStream).SendConnectRequest("bad host\r\n:443", nil))
+	sBad.CancelRead(0)
+	sBad.CancelWrite(0)
+
+	// Non-2xx CONNECT rejection.
+	sRej, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	rsRej := sRej.(*requestStream)
+	require.NoError(t, rsRej.SendConnectRequest("reject.test:443", http.Header{"Proxy-Authorization": {"Basic dXNlcjpwYXNz"}}))
+	code, status, err := rsRej.ReadConnectStatus()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, code)
+	require.Equal(t, "403 Forbidden", status)
+	hdrMu.Lock()
+	require.Equal(t, http.MethodConnect, gotMethod)
+	require.Equal(t, "reject.test:443", gotAuth)
+	require.Equal(t, "Basic dXNlcjpwYXNz", gotProxyAuth)
+	require.Equal(t, defaultUserAgent, gotUA)
+	hdrMu.Unlock()
+	sRej.CancelRead(0)
+	sRej.CancelWrite(0)
+
+	// 200 CONNECT with empty DATA frame + data + trailing HEADERS frame consumed cleanly.
+	sTr, err := cc.OpenRequestStreamNoDatagrams(ctx)
+	require.NoError(t, err)
+	rsTr := sTr.(*requestStream)
+	require.NoError(t, rsTr.SendConnectRequest("trailer.test:443", nil))
+	code, status, err = rsTr.ReadConnectStatus()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "200 OK", status)
+	got, err := io.ReadAll(rsTr)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(got))
+	_ = rsTr.Close()
+}
+
+func TestFrameParseErrorFormatAndUnwrap(t *testing.T) {
+	inner := &quic.StreamError{StreamID: 4, ErrorCode: 0x10}
+	err := &frameParseError{err: inner}
+	require.Equal(t, "http3: parsing frame failed: "+inner.Error(), err.Error())
+	require.ErrorIs(t, err, inner)
+	var se *quic.StreamError
+	require.True(t, errors.As(err, &se))
+	require.Equal(t, protocol.StreamID(4), se.StreamID)
+}
+
+func BenchmarkConnectStreamOpenSendRead(b *testing.B) {
+	ctx := context.Background()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "masque-bench")
+		w.Header().Set("Date", "Sat, 02 Jan 2027 15:00:00 GMT")
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &Server{
+		Handler:         handler,
+		TLSConfig:       ConfigureTLSConfig(testdata.GetTLSConfig()),
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true, MaxIncomingStreams: 1024},
+	}
+	ln, err := quic.ListenAddrEarly("127.0.0.1:0", srv.TLSConfig, srv.QUICConfig)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.ServeListener(ln) }()
+	defer srv.Close()
+
+	tr := &Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{NextProtoH3}},
+		EnableDatagrams: true,
+		QUICConfig:      &quic.Config{EnableDatagrams: true},
+	}
+	defer tr.Close()
+
+	qconn, err := quic.DialAddr(ctx, ln.Addr().String(), tr.TLSClientConfig, tr.QUICConfig)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cc := tr.NewClientConn(qconn)
+	hdr := http.Header{"Proxy-Authorization": {"Basic dXNlcjpwYXNz"}}
+
+	b.Run("Legacy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s, err := cc.TryOpenRequestStream()
+			if err != nil {
+				b.Fatal(err)
+			}
+			req := &http.Request{
+				Method: http.MethodConnect,
+				Host:   "example.com:443",
+				Header: hdr,
+			}
+			if err := s.SendRequestHeader(req); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := s.ReadResponse(); err != nil {
+				b.Fatal(err)
+			}
+			s.CancelRead(0)
+			s.CancelWrite(0)
+		}
+	})
+
+	b.Run("NoDatagramsFastPath", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s, err := cc.TryOpenRequestStreamNoDatagrams()
+			if err != nil {
+				b.Fatal(err)
+			}
+			rs := s.(*requestStream)
+			if err := rs.SendConnectRequest("example.com:443", hdr); err != nil {
+				b.Fatal(err)
+			}
+			if _, _, err := rs.ReadConnectStatus(); err != nil {
+				b.Fatal(err)
+			}
+			s.CancelRead(0)
+			s.CancelWrite(0)
+		}
 	})
 }

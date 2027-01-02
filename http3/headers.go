@@ -240,18 +240,30 @@ func parseHeaders(headers []qpack.HeaderField, isRequest bool) (header, error) {
 }
 
 func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit int) (header, error) {
-	hdr := header{Headers: make(http.Header, 8)}
+	return parseHeadersIncrementalMode(decode, isRequest, false, sizeLimit)
+}
+
+func parseHeadersIncrementalMode(decode qpack.DecodeFunc, isRequest, discardHeaders bool, sizeLimit int) (header, error) {
+	var hdr header
+	if !discardHeaders {
+		hdr.Headers = make(http.Header)
+	}
 	var readFirstRegularHeader, readContentLength bool
 	var seenPseudo uint8
 	var contentLengthStr string
 	var valSlab []string
+	slabCap := 4
 	addHeader := func(canon, val string) {
+		if discardHeaders {
+			return
+		}
 		if existing, ok := hdr.Headers[canon]; ok {
 			hdr.Headers[canon] = append(existing, val)
 			return
 		}
 		if len(valSlab) == 0 {
-			valSlab = make([]string, 12)
+			valSlab = make([]string, slabCap)
+			slabCap = 8
 		}
 		valSlab[0] = val
 		hdr.Headers[canon] = valSlab[:1:1]
@@ -350,7 +362,9 @@ func parseHeadersIncremental(decode qpack.DecodeFunc, isRequest bool, sizeLimit 
 				}
 			}
 			readFirstRegularHeader = true
-			addHeader(textproto.CanonicalMIMEHeaderKey(h.Name), h.Value)
+			if !discardHeaders {
+				addHeader(textproto.CanonicalMIMEHeaderKey(h.Name), h.Value)
+			}
 		}
 	}
 	hdr.ContentLength = -1
@@ -523,6 +537,20 @@ func updateResponseFromHeaders(rsp *http.Response, headerFields []qpack.HeaderFi
 	return updateResponseFromHeadersIncremental(rsp, decodeFromSlice(headerFields), math.MaxInt)
 }
 
+func parseStatusCode(statusStr string) (int, string, error) {
+	if len(statusStr) != 3 ||
+		statusStr[0] < '1' || statusStr[0] > '9' ||
+		statusStr[1] < '0' || statusStr[1] > '9' ||
+		statusStr[2] < '0' || statusStr[2] > '9' {
+		return 0, "", fmt.Errorf("invalid status code: %q", statusStr)
+	}
+	status := int(statusStr[0]-'0')*100 + int(statusStr[1]-'0')*10 + int(statusStr[2]-'0')
+	if status >= 100 && status < 600 {
+		return status, statusLineStrings[status-100], nil
+	}
+	return status, statusStr + " " + http.StatusText(status), nil
+}
+
 func updateResponseFromHeadersIncremental(rsp *http.Response, decode qpack.DecodeFunc, sizeLimit int) error {
 	hdr, err := parseHeadersIncremental(decode, false, sizeLimit)
 	if err != nil {
@@ -537,19 +565,12 @@ func updateResponseFromHeadersIncremental(rsp *http.Response, decode qpack.Decod
 	processTrailers(rsp)
 	rsp.ContentLength = hdr.ContentLength
 
-	if len(hdr.Status) != 3 ||
-		hdr.Status[0] < '1' || hdr.Status[0] > '9' ||
-		hdr.Status[1] < '0' || hdr.Status[1] > '9' ||
-		hdr.Status[2] < '0' || hdr.Status[2] > '9' {
-		return fmt.Errorf("invalid status code: %q", hdr.Status)
+	status, statusText, err := parseStatusCode(hdr.Status)
+	if err != nil {
+		return err
 	}
-	status := int(hdr.Status[0]-'0')*100 + int(hdr.Status[1]-'0')*10 + int(hdr.Status[2]-'0')
 	rsp.StatusCode = status
-	if status >= 100 && status < 600 {
-		rsp.Status = statusLineStrings[status-100]
-	} else {
-		rsp.Status = hdr.Status + " " + http.StatusText(status)
-	}
+	rsp.Status = statusText
 	return nil
 }
 

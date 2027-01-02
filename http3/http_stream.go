@@ -43,6 +43,11 @@ type RequestStream interface {
 	ReadResponse() (*http.Response, error)
 }
 
+type frameParseError struct{ err error }
+
+func (e *frameParseError) Error() string { return "http3: parsing frame failed: " + e.err.Error() }
+func (e *frameParseError) Unwrap() error { return e.err }
+
 var dataFrameBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, protocol.MaxPacketBufferSize)
@@ -132,6 +137,8 @@ func (s *stream) Read(b []byte) (int, error) {
 						return 0, err
 					}
 					s.trailerRsp.Trailer = hdr
+				} else if _, err := s.conn.decodeTrailers(s.Stream, f.Length, s.maxTrailerBytes); err != nil {
+					return 0, err
 				}
 				continue
 			default:
@@ -219,9 +226,6 @@ type requestStream struct {
 	useCount           *atomic.Int64
 	disableCompression bool
 	response           *http.Response
-	inlineResponse     http.Response
-	inlineState        stateTrackingStream
-	inlineDatagram     datagrammer
 	trace              *httptrace.ClientTrace
 
 	sentRequest   bool
@@ -229,6 +233,18 @@ type requestStream struct {
 	isConnect     bool
 	isHead        bool
 	firstByte     bool
+}
+
+type fullRequestStream struct {
+	rs             requestStream
+	inlineResponse http.Response
+}
+
+type datagramRequestStream struct {
+	rs             requestStream
+	inlineResponse http.Response
+	inlineState    stateTrackingStream
+	inlineDatagram datagrammer
 }
 
 var _ RequestStream = &requestStream{}
@@ -274,7 +290,18 @@ func (s *requestStream) SendRequestHeader(req *http.Request) error {
 	return s.requestWriter.WriteRequestHeader(s.Stream, req, s.requestedGzip)
 }
 
-func (s *requestStream) ReadResponse() (*http.Response, error) {
+// SendConnectRequest sends a plain HTTP/3 CONNECT request header without
+// requiring the caller to allocate an *http.Request or *url.URL.
+func (s *requestStream) SendConnectRequest(authority string, header http.Header) error {
+	if s.sentRequest {
+		return errors.New("http3: invalid duplicate use of SendRequestHeader")
+	}
+	s.isConnect = true
+	s.sentRequest = true
+	return s.requestWriter.WriteConnectRequestHeader(s.Stream, authority, header)
+}
+
+func (s *requestStream) readResponseHeaderBlock() ([]byte, bool, error) {
 	var fp *frameParser
 	if s.trace != nil && s.trace.GotFirstResponseByte != nil {
 		fp = &frameParser{
@@ -296,24 +323,59 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	if err != nil {
 		s.Stream.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
-		return nil, fmt.Errorf("http3: parsing frame failed: %w", err)
+		return nil, false, &frameParseError{err: err}
 	}
 	hf, ok := frame.(*headersFrame)
 	if !ok {
 		s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "expected first frame to be a HEADERS frame")
-		return nil, errors.New("http3: expected first frame to be a HEADERS frame")
+		return nil, false, errors.New("http3: expected first frame to be a HEADERS frame")
 	}
 	if hf.Length > s.maxHeaderBytes {
 		s.Stream.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
-		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
+		return nil, false, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
 	}
 	headerBlock, pooled := getQPACKDecodeBuf(hf.Length)
-	defer putQPACKDecodeBuf(headerBlock, pooled)
 	if _, err := io.ReadFull(s.Stream, headerBlock); err != nil {
+		putQPACKDecodeBuf(headerBlock, pooled)
 		s.Stream.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		s.Stream.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
-		return nil, fmt.Errorf("http3: failed to read response headers: %w", err)
+		return nil, false, fmt.Errorf("http3: failed to read response headers: %w", err)
+	}
+	return headerBlock, pooled, nil
+}
+
+func (s *requestStream) handleHeaderParseError(err error) error {
+	var qpackErr *qpackError
+	if errors.As(err, &qpackErr) {
+		// RFC 9204 §§2.2.3, 3.1, 4.5.1: invalid static index, illegal
+		// Required Insert Count, and invalid dynamic refs are connection
+		// errors of QPACK_DECOMPRESSION_FAILED. §7.4 allows a stream
+		// error only for values too large to decode. QPACK state is
+		// connection-scoped: after a decode failure every later stream
+		// on this connection would mis-decode, so closing the stream is
+		// not enough.
+		s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKDecompressionFailed), err.Error())
+		return fmt.Errorf("http3: invalid response: %w", err)
+	}
+	errCode := ErrCodeMessageError
+	if errors.Is(err, errHeaderTooLarge) {
+		errCode = ErrCodeExcessiveLoad
+	}
+	s.Stream.CancelRead(quic.StreamErrorCode(errCode))
+	s.Stream.CancelWrite(quic.StreamErrorCode(errCode))
+	return fmt.Errorf("http3: invalid response: %w", err)
+}
+
+func (s *requestStream) ReadResponse() (*http.Response, error) {
+	headerBlock, pooled, err := s.readResponseHeaderBlock()
+	if err != nil {
+		return nil, err
+	}
+	defer putQPACKDecodeBuf(headerBlock, pooled)
+	if s.response == nil {
+		s.response = &http.Response{}
+		s.trailerRsp = s.response
 	}
 	res := s.response
 	// Reset response fields that might have been set by a preceding 1xx informational response.
@@ -321,25 +383,7 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	res.Uncompressed = false
 	err = updateResponseFromHeadersIncremental(res, s.decoder.Decode(headerBlock), int(s.maxHeaderBytes))
 	if err != nil {
-		var qpackErr *qpackError
-		if errors.As(err, &qpackErr) {
-			// RFC 9204 §§2.2.3, 3.1, 4.5.1: invalid static index, illegal
-			// Required Insert Count, and invalid dynamic refs are connection
-			// errors of QPACK_DECOMPRESSION_FAILED. §7.4 allows a stream
-			// error only for values too large to decode. QPACK state is
-			// connection-scoped: after a decode failure every later stream
-			// on this connection would mis-decode, so closing the stream is
-			// not enough.
-			s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKDecompressionFailed), err.Error())
-			return nil, fmt.Errorf("http3: invalid response: %w", err)
-		}
-		errCode := ErrCodeMessageError
-		if errors.Is(err, errHeaderTooLarge) {
-			errCode = ErrCodeExcessiveLoad
-		}
-		s.Stream.CancelRead(quic.StreamErrorCode(errCode))
-		s.Stream.CancelWrite(quic.StreamErrorCode(errCode))
-		return nil, fmt.Errorf("http3: invalid response: %w", err)
+		return nil, s.handleHeaderParseError(err)
 	}
 
 	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
@@ -377,6 +421,41 @@ func (s *requestStream) ReadResponse() (*http.Response, error) {
 	}
 	res.Body = s.responseBody
 	return res, nil
+}
+
+// ReadConnectStatus reads and validates an HTTP/3 response header block for a
+// CONNECT tunnel without allocating an http.Header map or value slab.
+func (s *requestStream) ReadConnectStatus() (int, string, error) {
+	headerBlock, pooled, err := s.readResponseHeaderBlock()
+	if err != nil {
+		return 0, "", err
+	}
+	defer putQPACKDecodeBuf(headerBlock, pooled)
+	hdr, err := parseHeadersIncrementalMode(s.decoder.Decode(headerBlock), false, true, int(s.maxHeaderBytes))
+	if err != nil {
+		return 0, "", s.handleHeaderParseError(err)
+	}
+	if hdr.Status == "" {
+		return 0, "", s.handleHeaderParseError(errors.New("missing status field"))
+	}
+	statusCode, statusStr, err := parseStatusCode(hdr.Status)
+	if err != nil {
+		return 0, "", s.handleHeaderParseError(err)
+	}
+	isSuccessfulConnect := s.isConnect && statusCode >= 200 && statusCode < 300
+	bodyContentLength := hdr.ContentLength
+	if isSuccessfulConnect {
+		bodyContentLength = -1
+	} else if s.isHead || !bodyAllowedForStatus(statusCode) {
+		bodyContentLength = 0
+	}
+	s.respBody = hijackableBody{
+		body:       makeBody(&s.stream, bodyContentLength),
+		stopCancel: s.stopCancel,
+		useCount:   s.useCount,
+	}
+	s.responseBody = &s.respBody
+	return statusCode, statusStr, nil
 }
 
 func (s *stream) SendDatagram(b []byte) error {

@@ -44,6 +44,33 @@ func (w *requestWriter) WriteRequestHeader(str quic.Stream, req *http.Request, g
 	return nil
 }
 
+// WriteConnectRequestHeader encodes and writes a plain HTTP/3 CONNECT request
+// header without requiring the caller to allocate an *http.Request or *url.URL.
+func (w *requestWriter) WriteConnectRequestHeader(str quic.Stream, authority string, header http.Header) error {
+	host, err := httpguts.PunycodeHostPort(authority)
+	if err != nil {
+		return err
+	}
+	if !httpguts.ValidHostHeader(host) {
+		return errors.New("http3: invalid Host header")
+	}
+
+	pb := getHeaderEncoderBuf()
+	defer putHeaderEncoderBuf(pb)
+
+	pb.enc.WriteField(qpack.HeaderField{Name: ":authority", Value: host})
+	pb.enc.WriteField(qpack.HeaderField{Name: ":method", Value: http.MethodConnect})
+	if err := encodeHeaderFields(pb.enc, http.MethodConnect, header, false, 0, nil, false); err != nil {
+		return err
+	}
+
+	buf := (&headersFrame{Length: uint64(pb.headerBuf.Len())}).Append(pb.outBuf[:0])
+	buf = append(buf, pb.headerBuf.Bytes()...)
+	pb.outBuf = buf
+	_, err = str.Write(buf)
+	return err
+}
+
 func isExtendedConnectRequest(req *http.Request) bool {
 	return req.Method == http.MethodConnect && req.Proto != "" && req.Proto != "HTTP/1.1"
 }
@@ -129,11 +156,22 @@ func (w *requestWriter) encodeHeaders(enc *qpack.Encoder, req *http.Request, add
 		writeField("trailer", trailers)
 	}
 
+	return encodeHeaderFields(enc, method, req.Header, addGzipHeader, contentLength, trace, traceHeaders)
+}
+
+func encodeHeaderFields(enc *qpack.Encoder, method string, header http.Header, addGzipHeader bool, contentLength int64, trace *httptrace.ClientTrace, traceHeaders bool) error {
+	writeField := func(name, value string) {
+		enc.WriteField(qpack.HeaderField{Name: name, Value: value})
+		if traceHeaders {
+			traceWroteHeaderField(trace, name, value)
+		}
+	}
+
 	// Validate and encode headers in a single pass. enc writes into a pooled
 	// static-only QPACK buffer discarded on error, so returning early never
 	// pollutes shared encoder state.
 	var didUA bool
-	for k, vv := range req.Header {
+	for k, vv := range header {
 		if !httpguts.ValidHeaderFieldName(k) {
 			return fmt.Errorf("invalid HTTP header name %q", k)
 		}
